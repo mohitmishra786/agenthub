@@ -1,0 +1,12 @@
+[package]
+name = "hub-hook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hub-schema.workspace = true
+hub-store.workspace = true
+hub-trace.workspace = true

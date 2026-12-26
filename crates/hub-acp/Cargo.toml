@@ -1,0 +1,12 @@
+[package]
+name = "hub-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hub-capsule.workspace = true
+hub-schema.workspace = true
+memcage-core.workspace = true

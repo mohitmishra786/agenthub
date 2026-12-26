@@ -1,0 +1,26 @@
+[package]
+name = "hub-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hub"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hub-acp.workspace = true
+hub-adapters.workspace = true
+hub-capsule.workspace = true
+hub-hook.workspace = true
+hub-ingest.workspace = true
+hub-mcp.workspace = true
+hub-redact.workspace = true
+hub-schema.workspace = true
+hub-store.workspace = true
+hub-trace.workspace = true
+hub-web.workspace = true
+tracing.workspace = true

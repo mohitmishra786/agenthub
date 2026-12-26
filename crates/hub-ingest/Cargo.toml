@@ -1,0 +1,14 @@
+[package]
+name = "hub-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hub-adapters.workspace = true
+hub-redact.workspace = true
+hub-schema.workspace = true
+hub-store.workspace = true
+tokio.workspace = true
