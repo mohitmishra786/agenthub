@@ -395,7 +395,8 @@ mod tests {
                 .unwrap()
                 .contains("unverified")
         );
-        listener.set_nonblocking(true)?;
+        // The probe has connected, so this accept cannot wait forever. macOS would pass
+        // a nonblocking mode on to the socket and make the read race with the close.
         let (mut socket, _) = listener.accept()?;
         socket.set_read_timeout(Some(Duration::from_secs(1)))?;
         assert_eq!(socket.read(&mut [0; 32])?, 0);
