@@ -1,8 +1,17 @@
 //! Command-line entry point for the agenthub.
 
+mod doctor;
+mod init;
+
 #[path = "../../../benches/suite.rs"]
 mod suite;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use hub_schema::Config;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    Plain,
+    GeminiJson,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -17,6 +26,21 @@ struct Cli {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
+    /// Inspect local capabilities and storage without making changes.
+    Doctor {
+        /// Emit a versioned report with check statuses and remediation.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print snippets by default, or create them in an explicit output directory.
+    Init {
+        /// Show the configuration without writing files (default).
+        #[arg(long, conflicts_with = "write")]
+        dry_run: bool,
+        /// Exclusively create snippet files in DIR. Never edit live settings.
+        #[arg(long, value_name = "DIR")]
+        write: Option<std::path::PathBuf>,
+    },
     /// Run the local telemetry receiver and log tailer.
     Daemon {
         #[arg(long)]
@@ -27,7 +51,12 @@ enum Command {
         once: bool,
     },
     /// Handle a harness lifecycle event.
-    Hook { event: String },
+    Hook {
+        event: String,
+        /// Use gemini-json for SessionStart, AfterTool and SessionEnd in Gemini CLI.
+        #[arg(long, value_enum, default_value = "plain")]
+        format: Format,
+    },
     /// Serve MCP over stdio.
     Mcp,
     /// Prepare a handoff capsule.
@@ -78,6 +107,30 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()?)
 }
+fn hook(event: &str, format: Format) -> anyhow::Result<()> {
+    let run = || -> anyhow::Result<String> {
+        let (home, input) = if event == "SessionStart" {
+            (Config::location()?, serde_json::Value::Null)
+        } else {
+            let input = serde_json::from_reader(std::io::stdin().lock())?;
+            (Config::load()?.home, input)
+        };
+        let root = std::env::current_dir()?;
+        match format {
+            Format::GeminiJson => Ok(hub_hook::gemini(&home, event, &input, &root)?.to_string()),
+            Format::Plain => hub_hook::handle(&home, event, &input, &root),
+        }
+    };
+    match run() {
+        Ok(output) => print!("{output}"),
+        Err(_) if format == Format::GeminiJson => {
+            println!("{{}}");
+            anyhow::bail!("Gemini hook failed. Check event, input JSON and local state.")
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
 fn main() -> anyhow::Result<()> {
     // The startup hook is the only read-only command with a sub-5 ms budget.
     // Skip clap, configuration, SQLite, and the async runtime on this exact path.
@@ -88,19 +141,28 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if std::env::args_os()
+        .skip(1)
+        .eq(["hook", "SessionStart", "--format", "gemini-json"])
+    {
+        return hook("SessionStart", Format::GeminiJson);
+    }
     let cmd = Cli::parse().command;
-    let mut cfg = hub_schema::Config::load()?;
     tracing::debug!(
         tools = hub_mcp::MEMORY_TOOLS.len(),
         hook_tokens = hub_hook::TOC_TOKENS,
         shell = hub_acp::SHELL_DESCRIPTION
     );
     match cmd {
+        Some(Command::Doctor { json }) => doctor::run(json),
+        Some(Command::Init { write, .. }) => init::run(write.as_deref())?,
+        Some(Command::Hook { event, format }) => hook(&event, format)?,
         Some(Command::Daemon {
             prune,
             dry_run,
             once,
         }) => {
+            let mut cfg = Config::load()?;
             cfg.prune |= prune || dry_run;
             if once {
                 return hub_ingest::tail::scan(&cfg, dry_run);
@@ -112,23 +174,12 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Command::Stats) => println!(
             "{}",
-            serde_json::to_string_pretty(&hub_store::Store::open(&cfg.home)?.stats()?)?
+            serde_json::to_string_pretty(&hub_store::Store::open(&Config::load()?.home)?.stats()?)?
         ),
-        Some(Command::Hook { event }) => {
-            let v = if event == "SessionStart" {
-                serde_json::Value::Null
-            } else {
-                serde_json::from_reader(std::io::stdin())?
-            };
-            print!(
-                "{}",
-                hub_hook::handle(&cfg.home, &event, &v, &std::env::current_dir()?)?
-            );
-        }
         Some(Command::Handoff { goal, session }) => println!(
             "{}",
             hub_capsule::snapshot(
-                &hub_store::Store::open(&cfg.home)?,
+                &hub_store::Store::open(&Config::load()?.home)?,
                 &std::env::current_dir()?,
                 &session,
                 &goal,
@@ -136,13 +187,14 @@ fn main() -> anyhow::Result<()> {
             )?
         ),
         Some(Command::Attach { harness, .. }) => {
+            let cfg = Config::load()?;
             let _lock = hub_acp::delegate::exclusive(&cfg)?;
             hub_acp::raw(hub_schema::HarnessKind::parse(
                 harness.as_deref().unwrap_or(&cfg.harness),
             )?)?;
         }
-        Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(cfg))?,
-        None => runtime()?.block_on(hub_acp::shell(cfg))?,
+        Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(Config::load()?))?,
+        None => runtime()?.block_on(hub_acp::shell(Config::load()?))?,
         Some(Command::Setup { name, binary }) => hub_web::chrome::install(&name, &binary)?,
         Some(Command::Bench {
             mock,
@@ -152,13 +204,15 @@ fn main() -> anyhow::Result<()> {
             if let Some(port) = mock_cdp {
                 return runtime()?.block_on(suite::mock::serve(port));
             }
-            let report = runtime()?.block_on(suite::run(cfg, mock, urls.as_deref()))?;
+            let report = runtime()?.block_on(suite::run(Config::load()?, mock, urls.as_deref()))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Some(Command::Export { include_blobs }) => {
-            hub_store::Store::open(&cfg.home)?.export(std::io::stdout().lock(), include_blobs)?
+            hub_store::Store::open(&Config::load()?.home)?
+                .export(std::io::stdout().lock(), include_blobs)?
         }
         Some(Command::Gc { days, dry_run }) => {
+            let cfg = Config::load()?;
             let count =
                 hub_store::Store::open(&cfg.home)?.gc(days.or(cfg.retention_days), dry_run)?;
             println!(

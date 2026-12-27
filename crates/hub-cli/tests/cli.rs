@@ -13,7 +13,11 @@ fn hub(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hub"));
     cmd.env("HOME", dir)
         .env("AGENTHUB_HOME", dir.join("state"))
-        .env_remove("AGENTHUB_CONTROL");
+        .env_remove("AGENTHUB_CONTROL")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("GEMINI_CLI_HOME")
+        .env_remove("XDG_DATA_HOME");
     cmd
 }
 fn run(dir: &Path, args: &[&str]) -> Result<Value> {

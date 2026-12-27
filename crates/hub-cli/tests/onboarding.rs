@@ -1,0 +1,437 @@
+//! Black-box onboarding checks isolate discovery, working directory, credentials and state.
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+fn hub(home: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hub"));
+    cmd.env_clear()
+        .env("HOME", home.path())
+        .env("PATH", home.path().join("bin"))
+        .env("AGENTHUB_HOME", home.path().join("state"))
+        .current_dir(home.path());
+    cmd
+}
+fn doctor(cmd: &mut Command, code: i32) -> Result<Value> {
+    let o = cmd.args(["doctor", "--json"]).output()?;
+    assert_eq!(o.status.code(), Some(code), "{o:?}");
+    let v: Value = serde_json::from_slice(&o.stdout)?;
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["ok"], code == 0);
+    for check in v["checks"].as_array().unwrap() {
+        for field in ["name", "status", "detail", "remediation"] {
+            assert!(check[field].is_string())
+        }
+    }
+    Ok(v)
+}
+fn check<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()
+}
+fn state(home: &TempDir) -> Result<std::path::PathBuf> {
+    let path = home.path().join("state");
+    fs::create_dir(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    Ok(path)
+}
+#[test]
+fn doctor_empty_home_does_not_initialize() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let v = doctor(hub(&home).env_remove("AGENTHUB_HOME"), 0)?;
+    for name in [
+        "permissions",
+        "sqlite",
+        "cli.claude",
+        "logs.gemini",
+        "vcs.git",
+        "vcs.jj",
+        "browser.moli",
+        "browser.chrome-headless-shell",
+    ] {
+        assert_eq!(check(&v, name)["status"], "warning");
+    }
+    assert!(
+        check(&v, "memcage")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("fallback")
+    );
+    assert!(
+        check(&v, "otlp")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1:4318")
+    );
+    assert_eq!(fs::read_dir(home.path())?.count(), 0);
+    Ok(())
+}
+#[test]
+fn doctor_present_only_credentials() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    for json in [true, false] {
+        let mut cmd = hub(&home);
+        cmd.env("EXA_API_KEY", "never-echo-this").arg("doctor");
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output()?;
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("never-echo-this"));
+        assert!(out.stderr.is_empty());
+        if json {
+            let v: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(check(&v, "env.EXA_API_KEY")["status"], "ok");
+            assert_eq!(check(&v, "env.BRAVE_API_KEY")["status"], "warning");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn doctor_reports_unsafe_permissions_without_chmod() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = state(&home)?;
+    let config = path.join("config.toml");
+    fs::write(&config, "prune = false")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    for mode in [0o755, 0o700] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        let v = doctor(&mut hub(&home), 1)?;
+        assert_eq!(check(&v, "permissions")["status"], "error");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, mode);
+        assert_eq!(fs::metadata(&config)?.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_dir(&path)?.count(), 1);
+    }
+    Ok(())
+}
+#[test]
+fn doctor_validates_sqlite_without_sidecars() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    assert!(hub(&home).arg("stats").output()?.status.success());
+    let path = home.path().join("state");
+    let bytes = fs::read(path.join("state.db"))?;
+    let v = doctor(&mut hub(&home), 0)?;
+    assert_eq!(check(&v, "sqlite")["status"], "ok");
+    assert!(!path.join("state.db-shm").exists() && !path.join("state.db-wal").exists());
+    assert_eq!(bytes, fs::read(path.join("state.db"))?);
+    Ok(())
+}
+#[test]
+fn doctor_does_not_checkpoint_live_wal() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = state(&home)?;
+    let _db = hub_store::Store::open(&dir)?;
+    let wal = dir.join("state.db-wal");
+    let before = fs::read(&wal)?;
+    let v = doctor(&mut hub(&home), 0)?;
+    assert_eq!(check(&v, "sqlite")["status"], "warning");
+    assert_eq!(before, fs::read(wal)?);
+    Ok(())
+}
+#[test]
+fn doctor_bad_db_is_actionable() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let file = state(&home)?.join("state.db");
+    fs::write(&file, "broken")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let v = doctor(&mut hub(&home), 1)?;
+    assert_eq!(check(&v, "sqlite")["status"], "error");
+    assert_eq!(fs::read_to_string(&file)?, "broken");
+    Ok(())
+}
+#[test]
+fn doctor_invalid_config_never_echoes_source() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let file = state(&home)?.join("config.toml");
+    fs::write(&file, "not valid secret-input")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let v = doctor(&mut hub(&home), 1)?;
+    assert_eq!(check(&v, "config")["status"], "error");
+    assert!(!v.to_string().contains("secret-input"));
+    Ok(())
+}
+#[test]
+fn doctor_discovers_tools_without_executing_them() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let bin = home.path().join("bin");
+    fs::create_dir(&bin)?;
+    for name in [
+        "moli",
+        "chrome-headless-shell",
+        "git",
+        "jj",
+        "claude",
+        "codex",
+        "opencode",
+        "gemini",
+    ] {
+        let file = bin.join(name);
+        fs::write(&file, "#!/bin/sh\necho bad > executed")?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700))?;
+    }
+    let v = doctor(&mut hub(&home), 0)?;
+    for name in [
+        "browser.moli",
+        "browser.chrome-headless-shell",
+        "vcs.git",
+        "vcs.jj",
+        "cli.claude",
+        "cli.codex",
+        "cli.opencode",
+        "cli.gemini",
+    ] {
+        assert_eq!(check(&v, name)["status"], "ok");
+    }
+    assert!(!home.path().join("executed").exists());
+    Ok(())
+}
+#[test]
+fn vendor_home_discovery_shared_by_doctor_and_daemon() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().join("overridden");
+    let cmd = || {
+        let mut c = hub(&home);
+        for var in [
+            "CODEX_HOME",
+            "GEMINI_CLI_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "XDG_DATA_HOME",
+        ] {
+            c.env(var, &root);
+        }
+        c
+    };
+    for file in [
+        "projects/foo/main.jsonl",
+        "projects/foo/main/subagents/a.jsonl",
+        "sessions/2026/02/03/rollout-1.jsonl",
+        "tmp/foo/chats/session-a.jsonl",
+        "history/history.jsonl",
+    ] {
+        let p = root.join(file);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, "{\"sessionId\":\"test\"}\n")?;
+    }
+    fs::create_dir(root.join("opencode"))?;
+    let db = root.join("opencode/opencode.db");
+    hub_store::rusqlite::Connection::open(db)?.execute_batch(
+        "CREATE TABLE message(session_id,data);INSERT INTO message VALUES('s','{}');",
+    )?;
+    let v = doctor(&mut cmd(), 0)?;
+    for name in ["logs.codex", "logs.gemini", "logs.claude", "logs.opencode"] {
+        assert_eq!(check(&v, name)["status"], "ok");
+    }
+    assert!(cmd().args(["daemon", "--once"]).output()?.status.success());
+    let out = cmd().arg("export").output()?;
+    assert_eq!(String::from_utf8(out.stdout)?.lines().count(), 5);
+    Ok(())
+}
+#[test]
+fn dry_run_default_preserves_live_configs() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    fs::write(home.path().join(".claude.json"), "keep")?;
+    let first = hub(&home).arg("init").output()?;
+    let second = hub(&home).args(["init", "--dry-run"]).output()?;
+    assert!(first.status.success() && second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+    let preview = String::from_utf8(first.stdout)?;
+    for phrase in [
+        "claude mcp add",
+        "~/.codex/config.toml",
+        "~/.gemini/settings.json",
+        "opencode.json",
+        "AfterTool --format gemini-json",
+        "127.0.0.1:4318",
+        "hub mcp",
+    ] {
+        assert!(preview.contains(phrase));
+    }
+    assert_eq!(fs::read_dir(home.path())?.count(), 1);
+    assert_eq!(
+        fs::read_to_string(home.path().join(".claude.json"))?,
+        "keep"
+    );
+    Ok(())
+}
+fn write(home: &TempDir, path: &Path) -> Result<Output> {
+    Ok(hub(home).args(["init", "--write"]).arg(path).output()?)
+}
+#[test]
+fn init_valid_vendor_settings() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().canonicalize()?.join("snippets");
+    let out = write(&home, &dir)?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_dir(&dir)?.count(), 6);
+    for entry in fs::read_dir(&dir)? {
+        assert_eq!(entry?.metadata()?.permissions().mode() & 0o777, 0o600);
+    }
+    let read =
+        |file: &str| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(dir.join(file))?)?) };
+    let claude = read("claude-settings.snippet.json")?;
+    let gemini = read("gemini-settings.snippet.json")?;
+    for (settings, tool, flag) in [
+        (&claude, "PostToolUse", ""),
+        (&gemini, "AfterTool", " --format gemini-json"),
+    ] {
+        assert_eq!(settings["hooks"].as_object().unwrap().len(), 3);
+        for event in ["SessionStart", tool, "SessionEnd"] {
+            assert_eq!(
+                settings["hooks"][event][0]["hooks"][0]["command"],
+                format!("hub hook {event}{flag}")
+            );
+        }
+    }
+    assert_eq!(gemini["telemetry"]["otlpEndpoint"], "http://127.0.0.1:4318");
+    assert_eq!(
+        claude["env"]["OTEL_EXPORTER_OTLP_PROTOCOL"],
+        "http/protobuf"
+    );
+    assert_eq!(
+        read("claude-mcp.snippet.json")?["mcpServers"]["agenthub"],
+        json!({"command":"hub","args":["mcp"]})
+    );
+    assert_eq!(gemini["mcpServers"]["agenthub"]["command"], "hub");
+    assert_eq!(
+        read("opencode.snippet.json")?["mcp"]["agenthub"]["command"],
+        json!(["hub", "mcp"])
+    );
+    assert!(
+        fs::read_to_string(dir.join("opencode-plugin.snippet.txt"))?.contains("tool.execute.after")
+    );
+    let config = fs::read_to_string(dir.join("codex.snippet.toml"))?.parse::<toml::Table>()?;
+    assert_eq!(
+        config["mcp_servers"]["agenthub"]["command"].as_str(),
+        Some("hub")
+    );
+    assert_eq!(
+        config["otel"]["exporter"]["otlp-http"]["endpoint"].as_str(),
+        Some("http://127.0.0.1:4318/v1/logs")
+    );
+    assert!(!home.path().join("state").exists());
+    Ok(())
+}
+#[test]
+fn init_rejects_parent_and_file_symlinks() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    let real = root.join("real");
+    fs::create_dir(&real)?;
+    symlink(&real, root.join("link"))?;
+    for p in ["link", "link/out", "real/../out"] {
+        assert!(!write(&home, &root.join(p))?.status.success());
+    }
+    symlink(
+        root.join("missing"),
+        real.join("opencode-plugin.snippet.txt"),
+    )?;
+    assert!(!write(&home, &real)?.status.success());
+    assert!(!root.join("missing").exists());
+    assert_eq!(fs::read_dir(&real)?.count(), 1);
+    Ok(())
+}
+#[test]
+fn init_refuses_overwrite_and_implicit_target() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    for args in [
+        vec!["init", "--write"],
+        vec!["init", "--dry-run", "--write", "snippets"],
+    ] {
+        assert!(!hub(&home).args(args).output()?.status.success());
+    }
+    let dir = state(&home)?;
+    let p = dir.join("codex.snippet.toml");
+    fs::write(&p, "keep")?;
+    assert!(!write(&home, Path::new("state"))?.status.success());
+    assert_eq!(fs::read_to_string(p)?, "keep");
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    Ok(())
+}
+fn gemini(home: &TempDir, event: &str, input: &str, success: bool) -> Result<Value> {
+    let mut child = hub(home)
+        .args(["hook", event, "--format", "gemini-json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if !input.is_empty() {
+        child.stdin.take().unwrap().write_all(input.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    assert_eq!(out.status.success(), success, "{out:?}");
+    assert_eq!(out.stderr.is_empty(), success);
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+#[test]
+fn gemini_session_start_fast_path() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    assert_eq!(gemini(&home, "SessionStart", "", true)?, json!({}));
+    assert!(!home.path().join("state").exists());
+    let text = "context \"quoted\"\nline";
+    fs::write(state(&home)?.join("toc.txt"), text)?;
+    let v = gemini(&home, "SessionStart", "", true)?;
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], text);
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    Ok(())
+}
+#[test]
+fn gemini_tool_and_end_return_only_json() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let input = r#"{"session_id":"s","tool_name":"write_file","summary":"password=hidden"}"#;
+    for event in ["AfterTool", "SessionEnd"] {
+        assert_eq!(gemini(&home, event, input, true)?, json!({}));
+    }
+    let v = gemini(&home, "SessionStart", "", true)?;
+    assert!(v.to_string().contains("write_file") && !v.to_string().contains("hidden"));
+    Ok(())
+}
+#[test]
+fn gemini_invalid_input_still_emits_json() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    assert_eq!(gemini(&home, "AfterTool", "{bad", false)?, json!({}));
+    assert_eq!(gemini(&home, "AfterTool", "{}", false)?, json!({}));
+    assert_eq!(gemini(&home, "Unknown", "{}", false)?, json!({}));
+    Ok(())
+}
+
+#[test]
+fn doctor_rejects_linked_state_and_config() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = state(&home)?;
+    symlink(&dir, home.path().join("other"))?;
+    let v = doctor(
+        hub(&home).env("AGENTHUB_HOME", home.path().join("other")),
+        1,
+    )?;
+    assert_eq!(check(&v, "permissions")["status"], "error");
+    symlink(dir.join("missing"), dir.join("config.toml"))?;
+    let v = doctor(&mut hub(&home), 1)?;
+    assert_eq!(check(&v, "config")["status"], "error");
+    assert!(!dir.join("missing").exists());
+    Ok(())
+}
+
+#[test]
+fn doctor_flags_missing_fts5_on_wal_database() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let file = state(&home)?.join("state.db");
+    hub_store::rusqlite::Connection::open(&file)?
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE records(id INTEGER);")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let v = doctor(&mut hub(&home), 1)?;
+    assert_eq!(check(&v, "permissions")["status"], "ok");
+    assert_eq!(check(&v, "sqlite")["status"], "error");
+    Ok(())
+}

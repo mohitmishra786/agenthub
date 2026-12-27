@@ -37,6 +37,9 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | Command | Behaviour |
 | --- | --- |
 | `hub` | Interactive shell. Use `/switch gemini` or `/quit` in a Git worktree. |
+| `hub doctor [--json]` | Inspect permissions, SQLite, OTLP, tools, logs, search credentials and runtime capabilities without changing state. |
+| `hub init [--dry-run]` | Preview MCP, hook and OTLP snippets for all four harnesses. |
+| `hub init --write ./snippets` | Create six reviewable snippet files in an explicit directory. |
 | `hub daemon` | Listen on `127.0.0.1:4318` and poll local vendor logs. |
 | `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
@@ -54,12 +57,31 @@ Each tool server maintains its own active browser context. Browser search,
 remote fetch and live harness use depend on installed tools, configured
 credentials and reachable services.
 
+### First run
+
+Run `hub doctor` before onboarding. Missing optional tools, unused search
+providers, a new state directory and the POSIX fallback produce warnings
+and exit 0. Actionable errors exit 1. The versioned JSON report includes
+`ok` and a `checks` array with a name, status, detail and remediation for each
+check. Provider values are never printed. The OTLP probe checks TCP only.
+SQLite diagnostics inspect the checkpointed database read-only and warn if
+a live WAL may contain newer changes.
+
+Preview `hub init` and review the snippets before merging them into the
+listed targets. With `--write DIR`, the parent directory must exist.
+Agenthub rejects symlinks, parent traversal and existing snippet names.
+It never edits vendor settings. Put `hub` on the harness PATH and start
+`hub daemon` to collect telemetry. Claude uses `PostToolUse`. Gemini uses
+`AfterTool` and passes `--format gemini-json` on all three lifecycle hooks
+to keep stdout a single JSON object. Both can read the cached
+`SessionStart` context without opening SQLite.
+
 ### Configuration and privacy
 
 State defaults to `~/.local/share/agenthub`. Set `AGENTHUB_HOME` to a dedicated
 directory to isolate a project. The directory is private (0700), and
-`config.toml`, the database and blobs use 0600. The first invocation creates
-a default config. Override individual keys with `AGENTHUB_CONFIG_<KEY>`, for
+`config.toml`, the database and blobs use 0600. Commands that initialize storage
+create a default config. Override individual keys with `AGENTHUB_CONFIG_<KEY>`, for
 example `AGENTHUB_CONFIG_HARNESS_IDLE=600`. Keep credentials out of config.
 
 ```toml
@@ -90,14 +112,21 @@ server accepts a saved capsule and returns the result to its caller.
 Ingest accepts OTLP HTTP JSON or Protobuf under `/v1/traces`, `/v1/logs` and
 `/v1/metrics` with a 4 MiB request limit. Default log discovery covers
 `~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp` and
-`~/.local/share/opencode/opencode.db`. The immutable SQLite reader sees
-checkpointed rows only. Changing vendor schemas can cause records to be
-skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
+`~/.local/share/opencode/opencode.db`. Explicit `[logs]` entries take precedence
+over `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME` and `XDG_DATA_HOME`.
+Codex ingest reads rollouts, skipping prompt history. Exported activities
+include parent sessions or turn identifiers and marker states when available.
+The SQLite view `turn_states` summarizes each Codex session and turn.
+The immutable SQLite reader sees checkpointed rows only. Changing vendor
+schemas can cause records to be skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
 
 Archival is lossless after redaction. Secret detection is heuristic. Review
 exports before sharing them. Pruning defaults off, requires a complete JSONL
 file at least ten minutes old, and skips files while leases are registered.
-It cannot detect every external writer. Retention is indefinite unless a
+Torn lines wait for a newline. A complete corrupt record advances the cursor
+and logs only a file fingerprint, line number and error class. Affected files
+are excluded from automatic pruning, as are unfinished or ambiguous turns.
+The pruner cannot detect every external writer. Retention is indefinite unless a
 cutoff is supplied to GC or configured with `retention_days`. Dictionary
 training uses 900 samples for training and 100 for validation and requires
 a 10% reduction including frame overhead. Preserve the entire state directory,

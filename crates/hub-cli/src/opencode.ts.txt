@@ -1,0 +1,26 @@
+import type { Plugin } from "@opencode-ai/plugin"
+import { spawn } from "node:child_process"
+
+export const Agenthub: Plugin = async ({ directory }) => {
+  const hook = (event: string, session_id: string, tool_name?: string) =>
+    new Promise<void>((resolve) => {
+      const child = spawn("hub", ["hook", event], {
+        cwd: directory, stdio: ["pipe", "ignore", "inherit"]
+      })
+      child.on("error", () => resolve())
+      child.on("close", () => resolve())
+      child.stdin.on("error", () => resolve())
+      child.stdin.end(JSON.stringify({ session_id, tool_name }))
+    })
+  return {
+    "tool.execute.after": async (input) => {
+      await hook("PostToolUse", input.sessionID, input.tool)
+    },
+    event: async ({ event }) => {
+      if (event.type === "session.created")
+        await hook("SessionStart", event.properties.info.id)
+      if (event.type === "session.deleted")
+        await hook("SessionEnd", event.properties.info.id)
+    }
+  }
+}

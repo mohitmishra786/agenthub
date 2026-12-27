@@ -1561,9 +1561,11 @@ dependencies = [
  "hub-trace",
  "hub-web",
  "png",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
 ]
 

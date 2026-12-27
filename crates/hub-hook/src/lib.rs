@@ -67,6 +67,23 @@ pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String
     atomic_write(&toc, hub_trace::cards(&s)?.as_bytes())?;
     Ok(String::new())
 }
+/// Gemini expects exactly one JSON object per hook response.
+pub fn gemini(home: &Path, event: &str, input: &Value, root: &Path) -> Result<Value> {
+    let event = match event {
+        "AfterTool" => "PostToolUse",
+        "SessionStart" | "SessionEnd" => event,
+        _ => anyhow::bail!("unknown Gemini hook event"),
+    };
+    let text = handle(home, event, input, root)?;
+    if event == "SessionStart" && !text.is_empty() {
+        Ok(
+            serde_json::json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":text}}),
+        )
+    } else {
+        Ok(serde_json::json!({}))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

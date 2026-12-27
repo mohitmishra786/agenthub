@@ -185,7 +185,17 @@ impl Config {
         }
         ensure!(p.symlink_metadata()?.is_file(), "invalid config path");
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
-        let mut t = fs::read_to_string(p)?
+        Self::inspect(home)
+    }
+    /// Parse settings and environment overrides without initializing or repairing state.
+    pub fn inspect(home: PathBuf) -> Result<Self> {
+        let p = home.join("config.toml");
+        let input = match p.symlink_metadata() {
+            Ok(m) if m.is_file() => fs::read_to_string(p)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            _ => anyhow::bail!("invalid config path"),
+        };
+        let mut t = input
             .parse::<toml::Table>()
             .map_err(|_| anyhow::anyhow!("invalid config TOML"))?;
         for (k, v) in std::env::vars_os() {
