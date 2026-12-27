@@ -3,6 +3,7 @@ use hub_adapters::{opencode, parse, pruner};
 use hub_redact::scrub;
 use hub_schema::{Config, HarnessKind};
 use hub_store::{Record, Store, hash};
+use rusqlite::OptionalExtension;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -83,14 +84,14 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
         .as_bytes(),
     );
     let mut offset = store.checkpoint(&source)?;
-    let ingest = |off: i64, line: &str| -> Result<()> {
+    let mut prior_session:Option<String>=store.db.query_row("SELECT session FROM records WHERE source=? AND session!=source ORDER BY off DESC LIMIT 1",[&source],|r|r.get(0)).optional()?;
+    let mut ingest = |off: i64, line: &str| -> Result<()> {
         let payload = scrub(line);
         let u = parse(h, &payload);
-        let session = if u.session.is_empty() {
-            &source
-        } else {
-            &u.session
-        };
+        if !u.session.is_empty() {
+            prior_session = Some(u.session);
+        }
+        let session = prior_session.as_deref().unwrap_or(&source);
         store.append(Record {
             source: &source,
             offset: off,

@@ -2,8 +2,8 @@
 
 The [architecture](docs/ARCHITECTURE.md) and
 [roadmap and benchmarks](docs/ROADMAP_AND_BENCHMARKS.md) are the sources of
-truth. Follow the phase order and exit gates. Keep the scaffold lightweight
-and leave real backends for their scheduled phases.
+truth. Follow the phase order and exit gates. Keep Rustls as the portable default. Exercise the optional
+`wreq-impersonate` feature on macOS 26. Keep `rmcp` defaults disabled.
 
 ## Runtime constraints
 
@@ -44,6 +44,7 @@ In the Linux Cloud workspace, set these variables in every Rust shell.
 export CARGO_HOME=/workspace/.cargo
 export RUSTUP_HOME=/workspace/.rustup
 export PATH="/workspace/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 ```
 
 Run from the repository root.

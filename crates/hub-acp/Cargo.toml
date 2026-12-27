@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tempfile.workspace = true
+uuid = {version="1",features=["v4"]}
 hub-capsule.workspace = true
 hub-schema.workspace = true
 memcage-core.workspace = true
@@ -18,6 +20,3 @@ tokio.workspace = true
 agent-client-protocol = "5.10"
 portable-pty = "0.9"
 serde.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

@@ -149,6 +149,14 @@ impl Cdp {
         ensure!(after == url.as_str(), "navigation during screenshot");
         Ok(data?["data"].as_str().context("missing PNG")?.to_string())
     }
+    pub async fn hover(&mut self, x: Value, y: Value) -> Result<()> {
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y}),
+        )
+        .await?;
+        Ok(())
+    }
     pub async fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         self.call(
             "Emulation.setDeviceMetricsOverride",

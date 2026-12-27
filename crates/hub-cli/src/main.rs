@@ -1,5 +1,7 @@
 //! Command-line entry point for the agenthub.
 
+#[path = "../../../benches/suite.rs"]
+mod suite;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -48,7 +50,26 @@ enum Command {
         binary: std::path::PathBuf,
     },
     /// Run the local 16 GB benchmark suite.
-    Bench,
+    Bench {
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        urls: Option<std::path::PathBuf>,
+        #[arg(long, hide = true)]
+        mock_cdp: Option<u16>,
+    },
+    /// Stream scrubbed records as NDJSON.
+    Export {
+        #[arg(long)]
+        include_blobs: bool,
+    },
+    /// Remove expired records and unreferenced archive bodies.
+    Gc {
+        #[arg(long)]
+        days: Option<u32>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
@@ -105,13 +126,37 @@ fn main() -> anyhow::Result<()> {
                 false
             )?
         ),
-        Some(Command::Attach { harness, .. }) => hub_acp::raw(hub_schema::HarnessKind::parse(
-            harness.as_deref().unwrap_or(&cfg.harness),
-        )?)?,
+        Some(Command::Attach { harness, .. }) => {
+            let _lock = hub_acp::delegate::exclusive(&cfg)?;
+            hub_acp::raw(hub_schema::HarnessKind::parse(
+                harness.as_deref().unwrap_or(&cfg.harness),
+            )?)?;
+        }
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(cfg))?,
         None => runtime()?.block_on(hub_acp::shell(cfg))?,
         Some(Command::Setup { name, binary }) => hub_web::chrome::install(&name, &binary)?,
-        Some(Command::Bench) => anyhow::bail!("benchmarks require the browser engine"),
+        Some(Command::Bench {
+            mock,
+            urls,
+            mock_cdp,
+        }) => {
+            if let Some(port) = mock_cdp {
+                return runtime()?.block_on(suite::mock::serve(port));
+            }
+            let report = runtime()?.block_on(suite::run(cfg, mock, urls.as_deref()))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::Export { include_blobs }) => {
+            hub_store::Store::open(&cfg.home)?.export(std::io::stdout().lock(), include_blobs)?
+        }
+        Some(Command::Gc { days, dry_run }) => {
+            let count =
+                hub_store::Store::open(&cfg.home)?.gc(days.or(cfg.retention_days), dry_run)?;
+            println!(
+                "{}",
+                serde_json::json!({"dry_run":dry_run,"expired_blobs":count})
+            );
+        }
     }
     Ok(())
 }
@@ -138,7 +183,14 @@ mod tests {
             ),
             ("mcp", Command::Mcp),
             ("stats", Command::Stats),
-            ("bench", Command::Bench),
+            (
+                "bench",
+                Command::Bench {
+                    mock: false,
+                    urls: None,
+                    mock_cdp: None,
+                },
+            ),
         ] {
             assert_eq!(
                 Cli::try_parse_from(["hub", name]).unwrap().command,

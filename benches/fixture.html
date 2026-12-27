@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Agenthub browser fixture</title>
+<link rel="stylesheet" href="/vendor/tailwind.css">
+<script src="/vendor/react.js"></script>
+<script src="/vendor/react-dom.js"></script>
+<style>
+  body{font:16px system-ui;color:#183348;margin:36px;background:#f5f8fc}
+  main{gap:16px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+  section{border:2px solid #317769;background:white}
+  #cover{background:#edefee}
+  #menu span{display:none}#menu:hover span{display:block}
+  button{padding:12px}iframe{width:80px;height:32px}
+</style>
+<h1>Browser interaction checks</h1>
+<main class="grid gap-4">
+<section id="stack" class="relative"><button>Hidden</button><div id="cover" class="absolute inset-0 z-50">Modal</div></section>
+<section id="menu">Hover<span>Dropdown</span></section>
+<section><div id="controlledRoot"></div><input type="file" id="upload"></section>
+<section><button draggable="true" id="source">Move</button><button id="drop">Drop</button></section>
+<section><iframe title="Measured frame" id="frame" srcdoc="<b>frame</b>"></iframe></section>
+<section id="errors">Network errors</section>
+</main>
+<script>
+const main = document.querySelector('main');
+const variant = Number(location.pathname.split('/').pop()) || 0;
+main.style.gap = (12 + variant*4) + 'px';
+if (variant%2) { main.style.display = 'flex'; main.style.flexWrap = 'wrap'; }
+if (variant>2) main.style.flexDirection = 'column';
+let input = '', dropped = false;
+for (const el of main.children)
+  el.classList.add('flex','items-center','justify-center','p-6','bg-white','rounded-lg','shadow-md');
+function ControlledInput() {
+  const [value, setValue] = React.useState('');
+  return React.createElement('input', {id:'field', value, onChange:e => {
+    input = e.target.value;
+    setValue(input);
+  }});
+}
+const root = ReactDOM.createRoot(document.getElementById('controlledRoot'));
+ReactDOM.flushSync(() => root.render(React.createElement(ControlledInput)));
+drop.ondragover=e=>e.preventDefault();
+drop.ondrop=e=>{ e.preventDefault(); dropped = true; };
+window.hubCases = async () => {
+  const r=stack.querySelector('button').getBoundingClientRect();
+  const blocked=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===cover;
+  const hover=getComputedStyle(menu.querySelector('span')).display!=='none';
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,'hello');
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+  const dt=new DataTransfer();dt.items.add(new File(['test'],'test.txt'));upload.files=dt.files;
+  const controlled=input==='hello' && upload.files[0].name==='test.txt';
+  for(const [node,type] of [[source,'dragstart'],[drop,'dragover'],[drop,'drop'],[source,'dragend']])
+    node.dispatchEvent(new DragEvent(type,{bubbles:true,dataTransfer:dt}));
+  await new Promise(resolve=>setTimeout(()=>{frame.style.width='140px';resolve()},20));
+  const geometry=Math.round(frame.getBoundingClientRect().width)>=140;
+  console.error('expected fixture error');
+  const failed=(await fetch('/api/404')).status===404;
+  return [blocked,hover,controlled,dropped,geometry,failed];
+};
+</script></html>

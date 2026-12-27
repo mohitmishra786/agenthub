@@ -1,4 +1,4 @@
-//! Shared data contracts. These types perform no I/O.
+//! Shared data contracts and private configuration storage.
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub struct Config {
     #[serde(skip)]
     pub home: PathBuf,
+    #[serde(skip)]
+    pub traceparent: Option<String>,
+    #[serde(skip)]
+    pub control: Option<PathBuf>,
     pub logs: BTreeMap<String, Vec<PathBuf>>,
     pub prune: bool,
     pub retention_days: Option<u32>,
@@ -130,6 +134,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             home: PathBuf::new(),
+            traceparent: None,
+            control: None,
             logs: BTreeMap::new(),
             prune: false,
             retention_days: None,

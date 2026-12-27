@@ -6,8 +6,14 @@ use hub_schema::Config;
 use hub_store::Store;
 use serde_json::{Value, json};
 
-async fn refs(cdp: &mut Cdp) -> Result<Vec<String>> {
-    let v = cdp.eval(include_str!("inspect.js")).await?;
+async fn refs(cdp: &mut Cdp, refresh: bool) -> Result<Vec<String>> {
+    let v = cdp
+        .eval(if refresh {
+            include_str!("inspect.js")
+        } else {
+            "window.__hubLabels"
+        })
+        .await?;
     let mut lines = vec![];
     let mut bytes = 0;
     for item in v.as_array().context("expected interactive nodes")? {
@@ -21,7 +27,7 @@ async fn refs(cdp: &mut Cdp) -> Result<Vec<String>> {
     Ok(lines)
 }
 pub async fn inspect(cdp: &mut Cdp, cfg: &Config) -> Result<Value> {
-    let lines = refs(cdp).await?;
+    let lines = refs(cdp, true).await?;
     let dom = cdp.eval(include_str!("spill.js")).await?;
     let body = scrub(dom.as_str().context("missing DOM")?);
     let id = Store::open(&cfg.home)?.put(&body)?;
@@ -29,7 +35,7 @@ pub async fn inspect(cdp: &mut Cdp, cfg: &Config) -> Result<Value> {
 }
 pub async fn act(cdp: &mut Cdp, actions: &[Value]) -> Result<Value> {
     ensure!((1..=20).contains(&actions.len()), "expected 1–20 actions");
-    let before = refs(cdp).await?;
+    let before = refs(cdp, false).await?;
     for a in actions {
         let id = a["ref"]
             .as_str()
@@ -50,7 +56,7 @@ pub async fn act(cdp: &mut Cdp, actions: &[Value]) -> Result<Value> {
             ensure!(v == true, "blocked, stale or unsupported action")
         }
     }
-    let after = refs(cdp).await?;
+    let after = refs(cdp, true).await?;
     Ok(
         json!({"added":after.iter().filter(|s|!before.contains(s)).collect::<Vec<_>>(),"removed":before.iter().filter(|s|!after.contains(s)).collect::<Vec<_>>()}),
     )

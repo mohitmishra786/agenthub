@@ -1,4 +1,6 @@
 //! SQLite hot index and immutable, verified cold archive.
+mod archive;
+mod spans;
 use anyhow::{Result, ensure};
 use hub_redact::{Scrubbed, scrub};
 use hub_schema::{atomic_write, now, private_dir};
@@ -13,6 +15,7 @@ use std::{
 
 pub use rusqlite;
 pub struct Store {
+    maintenance: fs::File,
     pub db: Connection,
     pub blobs: PathBuf,
 }
@@ -51,6 +54,14 @@ pub struct Record<'a> {
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         private_dir(home)?;
+        let maintenance = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(home.join("maintenance.lock"))?;
+        maintenance.lock_shared()?;
         let blobs = home.join("blobs");
         private_dir(&blobs)?;
         private_dir(&blobs.join("dicts"))?;
@@ -71,14 +82,23 @@ impl Store {
         if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
             db.execute_batch(include_str!("schema.sql"))?;
         }
-        Ok(Self { db, blobs })
+        let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+        ensure!(version <= 2, "database was created by a newer version");
+        if version < 2 {
+            db.execute_batch(include_str!("v2.sql"))?;
+        }
+        Ok(Self {
+            db,
+            blobs,
+            maintenance,
+        })
     }
     pub fn put(&self, body: &Scrubbed) -> Result<String> {
         let bytes = body.as_bytes();
         let id = hash(bytes);
         let path = self.blobs.join(&id);
         if !path.try_exists()? {
-            atomic_write(&path, &zstd::bulk::compress(bytes, 3)?)?;
+            atomic_write(&path, &self.encode(bytes)?)?;
         }
         ensure!(self.get(&id)? == bytes, "archive verification failed");
         Ok(id)
@@ -88,7 +108,7 @@ impl Store {
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid blob id"
         );
-        let data = zstd::bulk::decompress(&fs::read(self.blobs.join(id))?, 32 * 1024 * 1024)?;
+        let data = self.decode(&fs::read(self.blobs.join(id))?)?;
         ensure!(hash(&data) == id, "corrupt archive");
         Ok(data)
     }
@@ -109,10 +129,14 @@ impl Store {
         let inserted=tx.execute("INSERT OR IGNORE INTO records(source,off,origin,session,tin,tout,blob,hits,ts) VALUES (?,?,?,?,?,?,?,?,?)",
             params![rec.source,rec.offset,rec.origin,rec.session,rec.tokens_in,rec.tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now()])?;
         if inserted > 0 {
+            let row_id = tx.last_insert_rowid();
+            if rec.source == "otlp/traces" {
+                spans::index(&tx, row_id, rec.payload)?;
+            }
             let text = rec.payload.as_str();
             tx.execute(
                 "INSERT INTO search(rowid,body) VALUES (?,?)",
-                params![tx.last_insert_rowid(), format!("{} {}", text, terms(text))],
+                params![row_id, format!("{} {}", text, terms(text))],
             )?;
         }
         tx.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(source) DO UPDATE SET off=max(off,excluded.off)",params![rec.source,rec.offset])?;
@@ -146,7 +170,7 @@ impl Store {
         let mut s=self.db.prepare("SELECT origin,count(*),sum(tin),sum(tout) FROM records GROUP BY origin ORDER BY origin")?;
         let rows=s.query_map([],|r|Ok(json!({"origin":r.get::<_,String>(0)?,"records":r.get::<_,i64>(1)?,"tokens_in":r.get::<_,i64>(2)?,"tokens_out":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
-            json!({"by_source":rows,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
+            json!({"by_source":rows,"span_count":self.db.query_row("SELECT count(*) FROM spans",[],|r|r.get::<_,i64>(0))?,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
         )
     }
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Value>> {

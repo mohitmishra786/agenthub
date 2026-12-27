@@ -1,4 +1,5 @@
 //! Supervised ACP sessions. Typed SDK requests travel over leased stdio.
+pub mod delegate;
 use agent_client_protocol::{
     schema::ProtocolVersion,
     v1::schema::{
@@ -27,7 +28,13 @@ pub const SHELL_DESCRIPTION: &str = "interactive ACP shell";
 
 fn spawn(cfg: &Config, name: &str, args: &[String]) -> Result<Lease> {
     let mut cmd = Command::new(args.first().context("empty harness command")?);
-    cmd.args(&args[1..]);
+    cmd.args(&args[1..]).env_remove("AGENTHUB_CONTROL");
+    if let Some(p) = &cfg.control {
+        cmd.env("AGENTHUB_CONTROL", p);
+    }
+    if let Some(trace) = &cfg.traceparent {
+        cmd.env("TRACEPARENT", trace);
+    }
     Posix.spawn(
         &mut cmd,
         cfg,
@@ -244,7 +251,9 @@ impl Shell {
         Ok(())
     }
 }
-pub async fn shell(cfg: Config) -> Result<()> {
+pub async fn shell(mut cfg: Config) -> Result<()> {
+    let _guard = delegate::exclusive(&cfg)?;
+    cfg.control = Some(cfg.home.join(format!("delegate-{}", uuid::Uuid::new_v4())));
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let _watch = Watch(tx);
     let h = HarnessKind::parse(&cfg.harness)?;
@@ -307,6 +316,16 @@ pub async fn interactive(
                 sh.hibernate(&root, true).await?;
                 break;
             };
+            if let Some(path) = sh.cfg.control.clone()
+                && path.try_exists()?
+            {
+                let request = serde_json::from_slice(&std::fs::read(&path)?)?;
+                match delegate::resume(&mut sh, &root, &request).await {
+                    Ok(report) => println!("{report}"),
+                    Err(e) => eprintln!("delegation failed: {e:#}"),
+                }
+                std::fs::remove_file(path)?;
+            }
             match result {
                 Ok(out) => println!("{out}"),
                 Err(e) => eprintln!("{e:#}"),

@@ -68,6 +68,9 @@ impl Engine {
             slot,
         }
     }
+    pub async fn pid(&self) -> Option<i32> {
+        self.slot.lock().await.as_ref().map(Worker::pid)
+    }
     pub async fn shutdown(&self) -> Result<()> {
         if let Some(mut w) = self.slot.lock().await.take() {
             w.close().await?

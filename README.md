@@ -5,10 +5,10 @@ Gemini CLI and OpenCode on a 16 GB Apple Silicon Mac. The design keeps one
 harness active, ties session history to code revisions and uses a five-tier
 web/UI engine to avoid keeping a full browser resident.
 
-**Scaffold status.** The `hub` binary parses commands and prints placeholder
-messages to stderr. No agent, listener, database or browser starts. The browser
-and storage stubs report unavailable operations. Redaction blocks all payloads
-until a scrubber is implemented.
+Agenthub runs on Unix with a POSIX process-group supervisor. Native memory
+pressure monitoring, enforced physical memory caps, Seatbelt and microVMs
+require a future memcage runtime. Current budgets describe intended limits
+and actual idle deadlines. Do not use this fallback to isolate untrusted code.
 
 Read the [architecture](docs/ARCHITECTURE.md) for the design and the
 [roadmap and benchmarks](docs/ROADMAP_AND_BENCHMARKS.md) for the build order,
@@ -17,7 +17,7 @@ guardrails and performance targets.
 ## Build and inspect
 
 Use stable Rust with rustfmt and Clippy. The workspace uses edition 2024
-and declares Rust 1.85 as its minimum version.
+and declares Rust 1.99 as its minimum version.
 
 ```sh
 cargo fmt --all -- --check
@@ -27,8 +27,81 @@ cargo test --workspace
 cargo run -p hub-cli -- --help
 ```
 
-Bare `hub` selects the interactive ACP shell placeholder. The other entry points
-are `hub daemon`, `hub hook`, `hub mcp`, `hub handoff`, `hub stats` and `hub bench`.
+Install with `cargo install --locked --path crates/hub-cli`. The default
+build uses Rustls, bundled SQLite with FTS5 and Zstd. Add
+`--features wreq-impersonate` for the BoringSSL backend on a machine with
+CMake, Clang and Perl. Production browser binaries are installed separately.
+
+## Working locally
+
+| Command | Behaviour |
+| --- | --- |
+| `hub` | Interactive shell. Use `/switch gemini` or `/quit` in a Git worktree. |
+| `hub daemon` | Listen on `127.0.0.1:4318` and poll local vendor logs. |
+| `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
+| `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
+| `hub stats` | Show record and token counts, indexed spans and dropped batches. |
+| `hub hook SessionStart` | Read a cached summary. PostToolUse and SessionEnd accept JSON on stdin. |
+| `hub handoff "Fix the test" --session run1` | Persist a scrubbed handoff and print its ID. |
+| `hub attach --raw codex` | Start a wrapped native PTY. This opens a new terminal session. |
+| `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
+| `hub export` | Stream NDJSON. Add `--include-blobs` to include scrubbed bodies. |
+| `hub gc --days 30 --dry-run` | Preview expiry. Stop active writers before running GC. |
+| `hub bench --mock` | Exercise all five scenarios with local browser doubles. |
+
+See the [browser guide](docs/WEB.md) and [benchmark guide](benches/README.md).
+Each tool server maintains its own active browser context. Browser search,
+remote fetch and live harness use depend on installed tools, configured
+credentials and reachable services.
+
+### Configuration and privacy
+
+State defaults to `~/.local/share/agenthub`. Set `AGENTHUB_HOME` to a dedicated
+directory to isolate a project. The directory is private (0700), and
+`config.toml`, the database and blobs use 0600. The first invocation creates
+a default config. Override individual keys with `AGENTHUB_CONFIG_<KEY>`, for
+example `AGENTHUB_CONFIG_HARNESS_IDLE=600`. Keep credentials out of config.
+
+```toml
+harness = "codex"
+prune = false
+harness_idle = 600
+moli_idle = 90
+chrome_idle = 60
+
+[logs]
+claude = ["/absolute/path/to/logs"]
+
+[acp]
+codex = ["/absolute/path/to/your-acp-adapter"]
+
+[native]
+claude = ["claude", "-p", "--output-format", "json"]
+```
+
+Shell commands use argument arrays. Native protocols receive the prompt as
+a final argument, which can appear in local process listings. Gemini and
+OpenCode try ACP first. ACP permission requests default to cancellation.
+An MCP child of the interactive shell queues delegation until the end of the
+current turn. The shell saves the parent capsule before retiring its lease,
+runs the child, then resumes the parent with a scrubbed summary. A standalone
+server accepts a saved capsule and returns the result to its caller.
+
+Ingest accepts OTLP HTTP JSON or Protobuf under `/v1/traces`, `/v1/logs` and
+`/v1/metrics` with a 4 MiB request limit. Default log discovery covers
+`~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp` and
+`~/.local/share/opencode/opencode.db`. The immutable SQLite reader sees
+checkpointed rows only. Changing vendor schemas can cause records to be
+skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
+
+Archival is lossless after redaction. Secret detection is heuristic. Review
+exports before sharing them. Pruning defaults off, requires a complete JSONL
+file at least ten minutes old, and skips files while leases are registered.
+It cannot detect every external writer. Retention is indefinite unless a
+cutoff is supplied to GC or configured with `retention_days`. Dictionary
+training uses 900 samples for training and 100 for validation and requires
+a 10% reduction including frame overhead. Preserve the entire state directory,
+including `blobs/dicts`, when backing up or restoring.
 
 ## Workspace map
 

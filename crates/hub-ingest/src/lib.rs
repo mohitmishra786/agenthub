@@ -180,6 +180,19 @@ pub fn router(store: Store) -> Router {
 pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(OTLP_ADDR).await?;
     let app = router(Store::open(&cfg.home)?);
+    let training_home = cfg.home.clone();
+    tokio::spawn(async move {
+        loop {
+            let home = training_home.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || Store::open(&home)?.train()).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("dictionary training failed, retaining previous codec");
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
     tokio::spawn(async move {
         let cfg = Arc::new(cfg);
         loop {

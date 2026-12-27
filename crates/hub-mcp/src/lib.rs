@@ -29,12 +29,13 @@ pub fn tools() -> Vec<Tool> {
         ("read_blob","Read scrubbed evidence",json!({"id":string}),"id"),
         ("capsule_read","Read a handoff",json!({"id":string}),"id"),
         ("capsule_write","Save a handoff",json!({"capsule":{"type":"object"},"session":string}),"capsule"),
+        ("delegate","Run a sequential child from a capsule",json!({"harness":string,"mode":{"enum":["implement","review","test","sequential"]},"capsule_id":string}),"harness"),
         ("web_search","Search the web",json!({"query":string}),"query"),
         ("web_fetch","Fetch readable text",json!({"url":string}),"url"),
         ("ui_inspect","Get interactive @e refs",json!({"url":string,"layout":{"type":"boolean"},"reason":string}),"url"),
         ("ui_act","Batch actions on refs",json!({"actions":{"type":"array","items":{"type":"object","properties":{"op":{"enum":["click","focus","hover","fill","drag"]},"ref":string,"value":string},"required":["op","ref"]}}}),"actions"),
         ("ui_screenshot","Capture a masked PNG",json!({"url":string,"width":integer,"height":integer}),""),
-    ].into_iter().map(|(n,d,p,r)|Tool::new(n,d,Arc::new(json!({"type":"object","properties":p,"required":if r.is_empty(){vec![]}else{vec![r]}}).as_object().unwrap().clone()))).collect()
+    ].into_iter().map(|(n,d,p,r)|Tool::new(n,d,Arc::new(json!({"type":"object","properties":p,"required":if n=="delegate"{vec!["harness","mode","capsule_id"]}else if r.is_empty(){vec![]}else{vec![r]}}).as_object().unwrap().clone()))).collect()
 }
 pub fn memory(cfg: &Config, name: &str, v: &Value) -> Result<Value> {
     let db = Store::open(&cfg.home)?;
@@ -89,7 +90,9 @@ impl ServerHandler for Server {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let v = Value::Object(req.arguments.unwrap_or_default());
-        let result = if WEB_TOOLS.contains(&req.name.as_ref()) {
+        let result = if req.name == "delegate" {
+            hub_acp::delegate::request(&self.0, &v).await
+        } else if WEB_TOOLS.contains(&req.name.as_ref()) {
             self.1.call(&req.name, &v).await
         } else {
             memory(&self.0, &req.name, &v)
@@ -123,6 +126,7 @@ mod tests {
     use super::*;
     #[test]
     fn web_schema_budget() {
+        assert_eq!(tools().len(), 11);
         let web: Vec<_> = tools()
             .into_iter()
             .filter(|t| WEB_TOOLS.contains(&t.name.as_ref()))
