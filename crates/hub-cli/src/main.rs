@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "hub",
     version,
-    about = "Agenthub scaffold. Defaults to the interactive ACP shell."
+    about = "Local agent telemetry and sessions. Defaults to the interactive ACP shell."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -16,7 +16,14 @@ struct Cli {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
     /// Run the local telemetry receiver and log tailer.
-    Daemon,
+    Daemon {
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        once: bool,
+    },
     /// Handle a harness lifecycle event.
     Hook,
     /// Serve MCP over stdio.
@@ -29,24 +36,36 @@ enum Command {
     Bench,
 }
 
-fn main() {
-    let entry = match Cli::parse().command {
-        None => hub_acp::SHELL_DESCRIPTION,
-        Some(Command::Daemon) => "daemon",
-        Some(Command::Hook) => "hook",
-        Some(Command::Mcp) => "MCP server",
-        Some(Command::Handoff) => "handoff",
-        Some(Command::Stats) => "stats",
-        Some(Command::Bench) => "bench",
-    };
+fn main() -> anyhow::Result<()> {
+    let cmd = Cli::parse().command;
+    let mut cfg = hub_schema::Config::load()?;
     tracing::debug!(
-        entry,
-        otlp = %hub_ingest::OTLP_ADDR,
-        toc_tokens = hub_hook::TOC_TOKENS,
-        web_tools = hub_mcp::WEB_TOOLS.len(),
-        "selected scaffold entry point"
+        tools = hub_mcp::WEB_TOOLS.len(),
+        hook_tokens = hub_hook::TOC_TOKENS,
+        shell = hub_acp::SHELL_DESCRIPTION
     );
-    eprintln!("hub: {entry} is a scaffold placeholder");
+    match cmd {
+        Some(Command::Daemon {
+            prune,
+            dry_run,
+            once,
+        }) => {
+            cfg.prune |= prune || dry_run;
+            if once {
+                return hub_ingest::tail::scan(&cfg, dry_run);
+            }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(hub_ingest::serve(cfg, dry_run))?;
+        }
+        Some(Command::Stats) => println!(
+            "{}",
+            serde_json::to_string_pretty(&hub_store::Store::open(&cfg.home)?.stats()?)?
+        ),
+        _ => anyhow::bail!("command unavailable in recorder-only build"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -61,7 +80,14 @@ mod tests {
     #[test]
     fn parses_each_subcommand() {
         for (name, expected) in [
-            ("daemon", Command::Daemon),
+            (
+                "daemon",
+                Command::Daemon {
+                    prune: false,
+                    dry_run: false,
+                    once: false,
+                },
+            ),
             ("hook", Command::Hook),
             ("mcp", Command::Mcp),
             ("handoff", Command::Handoff),

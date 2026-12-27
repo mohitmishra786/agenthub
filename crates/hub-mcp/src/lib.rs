@@ -2,7 +2,7 @@
 
 use hub_capsule::CapsuleBuilder;
 use hub_schema::HubError;
-use hub_store::BlobStore;
+use hub_store::Store;
 use hub_trace::TraceIndex;
 use hub_web::waterfall::Router;
 
@@ -25,7 +25,7 @@ pub const MEMORY_TOOLS: [&str; 5] = [
 pub trait StdioServer {
     fn serve(
         &self,
-        archive: &dyn BlobStore,
+        archive: &Store,
         traces: &dyn TraceIndex,
         capsules: &dyn CapsuleBuilder,
         web: &dyn Router,

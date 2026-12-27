@@ -7,4 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hub-redact.workspace = true
+rusqlite.workspace = true
+zstd.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
 hub-schema.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

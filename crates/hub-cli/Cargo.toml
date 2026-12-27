@@ -11,6 +11,9 @@ name = "hub"
 path = "src/main.rs"
 
 [dependencies]
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
 clap.workspace = true
 hub-acp.workspace = true
 hub-adapters.workspace = true

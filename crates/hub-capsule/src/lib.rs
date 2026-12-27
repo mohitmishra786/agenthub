@@ -1,11 +1,11 @@
 //! Persist handoff state before retiring the outgoing harness lease.
 
 use hub_schema::{HandoffCapsule, HarnessKind, HubError};
-use hub_store::BlobStore;
+use hub_store::Store;
 use memcage_core::LeaseHandle;
 
 pub trait CapsuleBuilder {
-    fn build(&self, session_id: &str, archive: &dyn BlobStore) -> Result<HandoffCapsule, HubError>;
+    fn build(&self, session_id: &str, archive: &Store) -> Result<HandoffCapsule, HubError>;
 }
 
 pub trait HibernateWake {

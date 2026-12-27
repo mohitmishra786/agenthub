@@ -13,22 +13,6 @@ pub struct MoliPool {
 
 impl Browser for MoliPool {
     fn navigate(&self, _: &str) -> Result<Page, HubError> {
-        Err(HubError::NotImplemented("Moli CDP"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_modes_are_inert() {
-        for layout in [false, true] {
-            let pool = MoliPool { layout };
-            assert!(matches!(
-                pool.navigate("about:blank"),
-                Err(HubError::NotImplemented("Moli CDP"))
-            ));
-        }
+        Err(HubError::msg("Moli CDP"))
     }
 }

@@ -18,7 +18,7 @@ members = [
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/mohitmishra786/agenthub"
 
@@ -26,8 +26,7 @@ repository = "https://github.com/mohitmishra786/agenthub"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync","time","macros","rt","net","signal","io-util","process"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", branch = "main" }
 
@@ -46,3 +45,10 @@ hub-hook = { path = "crates/hub-hook" }
 # For local co-development, uncomment and set the absolute checkout path.
 # [patch."https://github.com/mohitmishra786/memcage.git"]
 # memcage-core = { path = "/absolute/path/to/memcage/crates/memcage-core" }
+anyhow = "1"
+regex = "1"
+blake3 = "1"
+zstd = "0.13"
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile = "3"
+toml = "1"

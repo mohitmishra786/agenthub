@@ -13,26 +13,6 @@ pub struct ChromeShell {
 
 impl Browser for ChromeShell {
     fn navigate(&self, _: &str) -> Result<Page, HubError> {
-        Err(HubError::NotImplemented("chromiumoxide"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chrome_is_inert_even_with_a_lease() {
-        let shell = ChromeShell {
-            lease: LeaseHandle {
-                lease_id: "fixture".into(),
-                pgid: 123,
-                pid: 123,
-            },
-        };
-        assert!(matches!(
-            shell.navigate("about:blank"),
-            Err(HubError::NotImplemented("chromiumoxide"))
-        ));
+        Err(HubError::msg("chromiumoxide"))
     }
 }

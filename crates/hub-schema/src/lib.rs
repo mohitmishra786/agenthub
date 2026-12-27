@@ -1,7 +1,6 @@
 //! Shared data contracts. These types perform no I/O.
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HarnessKind {
@@ -44,12 +43,190 @@ pub struct HandoffCapsule {
     pub blob_refs: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Error)]
-pub enum HubError {
-    #[error("{0} is unavailable in this scaffold")]
-    NotImplemented(&'static str),
-}
+pub type HubError = anyhow::Error;
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
+impl HarnessKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini",
+            Self::OpenCode => "opencode",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_lowercase().as_str() {
+            "claude" | "claudecode" | "claude-code" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "gemini" | "geminicli" => Ok(Self::GeminiCli),
+            "opencode" => Ok(Self::OpenCode),
+            _ => anyhow::bail!("unknown harness"),
+        }
+    }
+}
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+pub fn private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "expected private directory"
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().context("no parent")?;
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(bytes)?;
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    #[serde(skip)]
+    pub home: PathBuf,
+    pub logs: BTreeMap<String, Vec<PathBuf>>,
+    pub prune: bool,
+    pub retention_days: Option<u32>,
+    pub machine_gb: u64,
+    pub harness_mb: u64,
+    pub harness_idle: u64,
+    pub moli_mb: u64,
+    pub moli_idle: u64,
+    pub chrome_mb: u64,
+    pub chrome_idle: u64,
+    pub harness: String,
+    pub acp: BTreeMap<String, Vec<String>>,
+    pub native: BTreeMap<String, Vec<String>>,
+    pub providers: Vec<String>,
+    pub keychain: BTreeMap<String, String>,
+    pub timeout_secs: u64,
+    pub cache_secs: u64,
+    pub browsers: BTreeMap<String, PathBuf>,
+    pub allow_private: Vec<std::net::IpAddr>,
+    pub sensitive_domains: Vec<String>,
+    pub provider_urls: BTreeMap<String, String>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            home: PathBuf::new(),
+            logs: BTreeMap::new(),
+            prune: false,
+            retention_days: None,
+            machine_gb: 16,
+            harness_mb: 4096,
+            harness_idle: 600,
+            moli_mb: 400,
+            moli_idle: 90,
+            chrome_mb: 1200,
+            chrome_idle: 60,
+            harness: "codex".into(),
+            acp: BTreeMap::new(),
+            native: BTreeMap::new(),
+            providers: ["exa", "parallel", "brave", "linkup"]
+                .map(String::from)
+                .to_vec(),
+            keychain: BTreeMap::new(),
+            timeout_secs: 15,
+            cache_secs: 3600,
+            browsers: BTreeMap::new(),
+            allow_private: vec![],
+            sensitive_domains: vec![],
+            provider_urls: BTreeMap::new(),
+        }
+    }
+}
+impl Config {
+    pub fn load() -> Result<Self> {
+        let home = std::env::var_os("AGENTHUB_HOME")
+            .map(PathBuf::from)
+            .unwrap_or(
+                PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
+                    .join(".local/share/agenthub"),
+            );
+        Self::open(home)
+    }
+    pub fn open(home: PathBuf) -> Result<Self> {
+        private_dir(&home)?;
+        let p = home.join("config.toml");
+        if !p.try_exists()? {
+            atomic_write(&p, toml::to_string_pretty(&Self::default())?.as_bytes())?;
+        }
+        ensure!(p.symlink_metadata()?.is_file(), "invalid config path");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        let mut t = fs::read_to_string(p)?
+            .parse::<toml::Table>()
+            .map_err(|_| anyhow::anyhow!("invalid config TOML"))?;
+        for (k, v) in std::env::vars_os() {
+            if let Some(key) = k.to_str().and_then(|s| s.strip_prefix("AGENTHUB_CONFIG_")) {
+                let s = v.to_string_lossy();
+                let val = format!("v={s}")
+                    .parse::<toml::Table>()
+                    .ok()
+                    .and_then(|mut t| t.remove("v"))
+                    .unwrap_or_else(|| toml::Value::String(s.into_owned()));
+                t.insert(key.to_lowercase(), val);
+            }
+        }
+        let mut cfg: Self = t
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid config field or type"))?;
+        cfg.home = home;
+        ensure!(
+            cfg.timeout_secs > 0
+                && cfg.harness_idle > 0
+                && cfg.chrome_idle > 0
+                && cfg.moli_idle > 0,
+            "timeouts must be positive"
+        );
+        Ok(cfg)
+    }
+    pub fn key(&self, provider: &str) -> Option<String> {
+        std::env::var(format!("{}_API_KEY", provider.to_uppercase()))
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.keychain
+                    .get(provider)
+                    .and_then(|service| keychain(service))
+            })
+    }
+}
+#[cfg(target_os = "macos")]
+fn keychain(service: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+#[cfg(not(target_os = "macos"))]
+fn keychain(_: &str) -> Option<String> {
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;
