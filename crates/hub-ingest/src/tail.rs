@@ -66,13 +66,19 @@ fn visit(
 pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> Result<()> {
     let mut file = fs::File::open(p)?;
     let meta = file.metadata()?;
+    // APFS may backdate birth time when mtime is moved earlier. Use a
+    // stable prefix of the first complete record to distinguish inode reuse.
+    let mut prefix = Vec::new();
+    if p.extension().is_some_and(|s| s == "jsonl") {
+        BufReader::new(file.by_ref().take(4096)).read_until(b'\n', &mut prefix)?;
+    }
     let source = hash(
         format!(
             "{}:{}:{}:{:?}",
             h.name(),
             meta.dev(),
             meta.ino(),
-            meta.created().ok()
+            hash(&prefix)
         )
         .as_bytes(),
     );

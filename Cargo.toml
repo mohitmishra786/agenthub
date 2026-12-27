@@ -26,7 +26,7 @@ repository = "https://github.com/mohitmishra786/agenthub"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync","time","macros","rt","net","signal","io-util","process"] }
+tokio = { version = "1", features = ["sync","time","macros","rt","net","signal","io-util","process","io-std","rt-multi-thread"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", branch = "main" }
 
@@ -38,7 +38,6 @@ hub-ingest = { path = "crates/hub-ingest" }
 hub-trace = { path = "crates/hub-trace" }
 hub-capsule = { path = "crates/hub-capsule" }
 hub-acp = { path = "crates/hub-acp" }
-hub-web = { path = "crates/hub-web" }
 hub-mcp = { path = "crates/hub-mcp" }
 hub-hook = { path = "crates/hub-hook" }
 

@@ -25,22 +25,38 @@ enum Command {
         once: bool,
     },
     /// Handle a harness lifecycle event.
-    Hook,
+    Hook { event: String },
     /// Serve MCP over stdio.
     Mcp,
     /// Prepare a handoff capsule.
-    Handoff,
+    Handoff {
+        goal: String,
+        #[arg(long, default_value = "manual")]
+        session: String,
+    },
+    /// Open a wrapped native harness terminal.
+    Attach {
+        #[arg(long, required = true)]
+        raw: bool,
+        harness: Option<String>,
+    },
     /// Show cross-harness statistics.
     Stats,
     /// Run the local 16 GB benchmark suite.
     Bench,
 }
 
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?)
+}
 fn main() -> anyhow::Result<()> {
     let cmd = Cli::parse().command;
     let mut cfg = hub_schema::Config::load()?;
     tracing::debug!(
-        tools = hub_mcp::WEB_TOOLS.len(),
+        tools = hub_mcp::MEMORY_TOOLS.len(),
         hook_tokens = hub_hook::TOC_TOKENS,
         shell = hub_acp::SHELL_DESCRIPTION
     );
@@ -63,7 +79,33 @@ fn main() -> anyhow::Result<()> {
             "{}",
             serde_json::to_string_pretty(&hub_store::Store::open(&cfg.home)?.stats()?)?
         ),
-        _ => anyhow::bail!("command unavailable in recorder-only build"),
+        Some(Command::Hook { event }) => {
+            let v = if event == "SessionStart" {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_reader(std::io::stdin())?
+            };
+            print!(
+                "{}",
+                hub_hook::handle(&cfg.home, &event, &v, &std::env::current_dir()?)?
+            );
+        }
+        Some(Command::Handoff { goal, session }) => println!(
+            "{}",
+            hub_capsule::snapshot(
+                &hub_store::Store::open(&cfg.home)?,
+                &std::env::current_dir()?,
+                &session,
+                &goal,
+                false
+            )?
+        ),
+        Some(Command::Attach { harness, .. }) => hub_acp::raw(hub_schema::HarnessKind::parse(
+            harness.as_deref().unwrap_or(&cfg.harness),
+        )?)?,
+        Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(cfg))?,
+        None => runtime()?.block_on(hub_acp::shell(cfg))?,
+        Some(Command::Bench) => anyhow::bail!("benchmarks require the browser engine"),
     }
     Ok(())
 }
@@ -88,9 +130,7 @@ mod tests {
                     once: false,
                 },
             ),
-            ("hook", Command::Hook),
             ("mcp", Command::Mcp),
-            ("handoff", Command::Handoff),
             ("stats", Command::Stats),
             ("bench", Command::Bench),
         ] {

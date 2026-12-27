@@ -25,5 +25,4 @@ hub-redact.workspace = true
 hub-schema.workspace = true
 hub-store.workspace = true
 hub-trace.workspace = true
-hub-web.workspace = true
 tracing.workspace = true

@@ -10,3 +10,12 @@ repository.workspace = true
 hub-schema.workspace = true
 hub-store.workspace = true
 memcage-core.workspace = true
+hub-trace.workspace = true
+hub-redact.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+nix = { version="0.31", features=["signal","process"] }
+
+[dev-dependencies]
+tempfile.workspace = true

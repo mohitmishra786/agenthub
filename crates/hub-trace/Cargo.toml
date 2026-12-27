@@ -9,3 +9,9 @@ repository.workspace = true
 [dependencies]
 hub-schema.workspace = true
 hub-store.workspace = true
+hub-redact.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
