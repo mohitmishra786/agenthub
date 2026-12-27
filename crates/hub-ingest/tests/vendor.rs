@@ -450,6 +450,10 @@ fn backlog_of_one_harness_does_not_starve_another() -> Result<()> {
     fs::write(&backlog, "{\"sessionId\":\"s\"}\n".repeat(400))?;
     let rollout = dir.path().join("rollout-a.jsonl");
     fs::write(&rollout, ROLLOUT)?;
+    // Without explicit roots the scan would read the logs of the current user.
+    for name in ["gemini", "opencode"] {
+        cfg.logs.insert(name.into(), vec![]);
+    }
     cfg.logs.insert("claude".into(), vec![backlog]);
     cfg.logs.insert("codex".into(), vec![rollout]);
     let count = |origin: &str| -> Result<i64> {
