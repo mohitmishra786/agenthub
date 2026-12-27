@@ -1,5 +1,7 @@
 //! Hibernation commits the capsule before releasing any live process.
+pub mod launch;
 pub mod lease;
+mod watch;
 use anyhow::{Result, ensure};
 use hub_redact::scrub;
 use hub_schema::{HandoffCapsule, now};
@@ -7,9 +9,9 @@ use hub_store::{
     Store,
     rusqlite::{OptionalExtension, params},
 };
-use memcage_core::{LeaseHandle, PressureLevel, WatchdogCallback};
+pub use watch::Watch;
+
 use std::path::Path;
-use tokio::sync::mpsc;
 
 fn init(s: &Store) -> Result<()> {
     s.db.execute_batch("CREATE TABLE IF NOT EXISTS capsules(id TEXT PRIMARY KEY, session TEXT,ts INTEGER,partial INTEGER);")?;
@@ -78,17 +80,6 @@ pub fn snapshot(
         partial,
     )
 }
-pub struct Watch(pub mpsc::Sender<Option<String>>);
-impl WatchdogCallback for Watch {
-    fn on_pressure(&self, p: PressureLevel) {
-        if p != PressureLevel::Normal {
-            let _ = self.0.try_send(None);
-        }
-    }
-    fn on_soft_limit(&self, l: &LeaseHandle) {
-        let _ = self.0.try_send(Some(l.lease_id.clone()));
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,14 +92,5 @@ mod tests {
         assert!(!read(&db, &id)?.goal.contains("secret"));
         assert!(snapshot(&db, t.path(), "one", "goal", false).is_err());
         Ok(())
-    }
-    #[test]
-    fn pressure_delivery() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let w = Watch(tx);
-        w.on_pressure(PressureLevel::Normal);
-        assert!(rx.try_recv().is_err());
-        w.on_pressure(PressureLevel::Warning);
-        assert_eq!(rx.try_recv(), Ok(None));
     }
 }

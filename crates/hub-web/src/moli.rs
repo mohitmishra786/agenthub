@@ -3,17 +3,17 @@ use crate::{chrome, fetch};
 use anyhow::{Context, Result, ensure};
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, NavigateParams};
 use futures_util::{SinkExt, StreamExt};
-use hub_capsule::lease::{Lease, Posix, Supervisor};
+use hub_capsule::lease::{Job, Lease};
 use hub_schema::Config;
 use memcage_core::MemoryBudget;
 use reqwest::Url;
 use serde_json::{Value, json};
+use std::process::Command;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    process::Command,
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -274,7 +274,7 @@ impl Worker {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
-        let (mut cmd, mb, ttl) = if mode == Mode::Chrome {
+        let (cmd, mb, ttl) = if mode == Mode::Chrome {
             (
                 chrome::command(&cfg, port, profile.path())?,
                 cfg.chrome_mb,
@@ -288,17 +288,9 @@ impl Worker {
             }
             (cmd, cfg.moli_mb, cfg.moli_idle)
         };
-        let mut lease = Posix.spawn(
-            &mut cmd,
-            &cfg,
-            "browser",
-            MemoryBudget {
-                soft_limit_mb: mb * 3 / 4,
-                hard_limit_mb: mb,
-                idle_ttl_secs: ttl,
-            },
-        )?;
-        if let Some(mut out) = lease.child.stdout.take() {
+        let mut lease =
+            Job::new(cmd, "browser", MemoryBudget::with_hard_limit(mb, ttl))?.piped(&cfg)?;
+        if let Some(mut out) = lease.stdout.take() {
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
             });
@@ -309,10 +301,7 @@ impl Worker {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let ws = loop {
-            ensure!(
-                lease.child.try_wait()?.is_none(),
-                "browser exited before CDP ready"
-            );
+            ensure!(!lease.finished(), "browser exited before CDP ready");
             if let Ok(resp) = client.get(&addr).send().await
                 && let Ok(v) = resp.json::<Value>().await
                 && let Some(ws) = v["webSocketDebuggerUrl"].as_str()
@@ -357,7 +346,7 @@ impl Worker {
         Ok(())
     }
     pub fn expired(&self) -> bool {
-        self.last.elapsed().as_secs() >= self.lease.budget.idle_ttl_secs
+        self.lease.finished() || self.last.elapsed().as_secs() >= self.lease.budget.idle_ttl_secs
     }
     pub fn pid(&self) -> i32 {
         self.lease.handle.pid

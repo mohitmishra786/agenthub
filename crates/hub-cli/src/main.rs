@@ -26,6 +26,8 @@ struct Cli {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
+    #[command(name = "__launch", hide = true)]
+    Launch,
     /// Inspect local capabilities and storage without making changes.
     Doctor {
         /// Emit a versioned report with check statuses and remediation.
@@ -132,6 +134,9 @@ fn hook(event: &str, format: Format) -> anyhow::Result<()> {
     Ok(())
 }
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|s| s == "__launch") {
+        return hub_capsule::launch::enter();
+    }
     // The startup hook is the only read-only command with a sub-5 ms budget.
     // Skip clap, configuration, SQLite, and the async runtime on this exact path.
     if std::env::args_os().skip(1).eq(["hook", "SessionStart"]) {
@@ -148,12 +153,19 @@ fn main() -> anyhow::Result<()> {
         return hook("SessionStart", Format::GeminiJson);
     }
     let cmd = Cli::parse().command;
+    if matches!(
+        cmd,
+        None | Some(Command::Daemon { .. } | Command::Attach { .. } | Command::Mcp)
+    ) {
+        hub_capsule::lease::recover(&Config::location()?)?;
+    }
     tracing::debug!(
         tools = hub_mcp::MEMORY_TOOLS.len(),
         hook_tokens = hub_hook::TOC_TOKENS,
         shell = hub_acp::SHELL_DESCRIPTION
     );
     match cmd {
+        Some(Command::Launch) => anyhow::bail!("invalid launch gate"),
         Some(Command::Doctor { json }) => doctor::run(json),
         Some(Command::Init { write, .. }) => init::run(write.as_deref())?,
         Some(Command::Hook { event, format }) => hook(&event, format)?,
@@ -189,9 +201,10 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Attach { harness, .. }) => {
             let cfg = Config::load()?;
             let _lock = hub_acp::delegate::exclusive(&cfg)?;
-            hub_acp::raw(hub_schema::HarnessKind::parse(
-                harness.as_deref().unwrap_or(&cfg.harness),
-            )?)?;
+            runtime()?.block_on(hub_acp::raw(
+                &cfg,
+                hub_schema::HarnessKind::parse(harness.as_deref().unwrap_or(&cfg.harness))?,
+            ))?;
         }
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(Config::load()?))?,
         None => runtime()?.block_on(hub_acp::shell(Config::load()?))?,

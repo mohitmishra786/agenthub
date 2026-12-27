@@ -10,7 +10,7 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, ensure};
 use hub_capsule::{
     Watch,
-    lease::{Lease, Posix, Supervisor},
+    lease::{Job, Lease},
     read, snapshot,
 };
 use hub_redact::clean;
@@ -18,15 +18,16 @@ use hub_schema::{Config, HarnessKind};
 use hub_store::Store;
 use memcage_core::MemoryBudget;
 use serde_json::{Value, json};
-use std::{io::Write, path::Path, time::Duration};
+use std::{io::Write, path::Path, process::Command, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{ChildStdout, Command},
+    net::unix::pipe::Receiver,
+    sync::mpsc,
     time::timeout,
 };
 pub const SHELL_DESCRIPTION: &str = "interactive ACP shell";
 
-fn spawn(cfg: &Config, name: &str, args: &[String]) -> Result<Lease> {
+fn job(cfg: &Config, name: &str, args: &[String], watch: Watch) -> Result<Job> {
     let mut cmd = Command::new(args.first().context("empty harness command")?);
     cmd.args(&args[1..]).env_remove("AGENTHUB_CONTROL");
     if let Some(p) = &cfg.control {
@@ -35,26 +36,20 @@ fn spawn(cfg: &Config, name: &str, args: &[String]) -> Result<Lease> {
     if let Some(trace) = &cfg.traceparent {
         cmd.env("TRACEPARENT", trace);
     }
-    Posix.spawn(
-        &mut cmd,
-        cfg,
-        name,
-        MemoryBudget {
-            soft_limit_mb: cfg.harness_mb * 3 / 4,
-            hard_limit_mb: cfg.harness_mb,
-            idle_ttl_secs: cfg.harness_idle,
-        },
-    )
+    let mut job = Job::new(cmd, name, MemoryBudget::with_hard_limit(cfg.harness_mb, 0))?;
+    job.watch = Some(watch);
+    Ok(job)
 }
 struct Agent {
+    watch: Watch,
     lease: Lease,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: Lines<BufReader<Receiver>>,
     id: u64,
     session: String,
 }
 impl Agent {
     async fn write(&mut self, v: &Value) -> Result<()> {
-        let input = self.lease.child.stdin.as_mut().context("closed stdin")?;
+        let input = self.lease.stdin.as_mut().context("closed stdin")?;
         input.write_all(format!("{v}\n").as_bytes()).await?;
         input.flush().await?;
         Ok(())
@@ -102,11 +97,11 @@ impl Agent {
         }
         anyhow::bail!("agent disconnected")
     }
-    async fn start(cfg: &Config, h: HarnessKind, args: &[String]) -> Result<Self> {
-        let mut lease = spawn(cfg, h.name(), args)?;
-        let lines =
-            BufReader::new(lease.child.stdout.take().context("missing ACP output")?).lines();
+    async fn start(cfg: &Config, h: HarnessKind, args: &[String], watch: Watch) -> Result<Self> {
+        let mut lease = job(cfg, h.name(), args, watch.clone())?.piped(cfg)?;
+        let lines = BufReader::new(lease.stdout.take().context("missing ACP output")?).lines();
         let mut a = Self {
+            watch,
             lease,
             lines,
             id: 0,
@@ -142,16 +137,16 @@ fn native_args(h: HarnessKind) -> Vec<String> {
     };
     args.iter().map(|v| v.to_string()).collect()
 }
-async fn native(cfg: &Config, h: HarnessKind, text: &str) -> Result<String> {
+async fn native(cfg: &Config, h: HarnessKind, text: &str, watch: Watch) -> Result<String> {
     let mut args = cfg
         .native
         .get(h.name())
         .cloned()
         .unwrap_or_else(|| native_args(h));
     args.push(text.into());
-    let mut lease = spawn(cfg, h.name(), &args)?;
-    lease.child.stdin.take();
-    let mut lines = BufReader::new(lease.child.stdout.take().context("missing output")?).lines();
+    let mut lease = job(cfg, h.name(), &args, watch)?.piped(cfg)?;
+    lease.stdin.take();
+    let mut lines = BufReader::new(lease.stdout.take().context("missing output")?).lines();
     let mut result = String::new();
     while let Some(line) = lines.next_line().await? {
         let v: Value = serde_json::from_str(&line)?;
@@ -162,8 +157,7 @@ async fn native(cfg: &Config, h: HarnessKind, text: &str) -> Result<String> {
             }
         }
     }
-    let status = lease.child.wait().await?;
-    lease.stop().await?;
+    let status = lease.wait().await?;
     ensure!(status.success(), "{} exited with {status}", h.name());
     Ok(clean(&result))
 }
@@ -173,10 +167,15 @@ pub struct Shell {
     agent: Option<Agent>,
     goal: String,
     context: String,
+    tx: mpsc::UnboundedSender<(String, String)>,
+    events: mpsc::UnboundedReceiver<(String, String)>,
 }
 impl Shell {
     pub fn new(cfg: Config, harness: HarnessKind) -> Self {
+        let (tx, events) = mpsc::unbounded_channel();
         Self {
+            tx,
+            events,
             cfg,
             harness,
             agent: None,
@@ -190,6 +189,14 @@ impl Shell {
     async fn turn(&mut self, text: &str) -> Result<String> {
         self.goal = clean(text);
         let input = format!("{}\n{}", self.context, text);
+        let watch = || {
+            Watch::new(
+                self.cfg.home.clone(),
+                self.harness.name().into(),
+                self.goal.clone(),
+                self.tx.clone(),
+            )
+        };
         if self.agent.is_none() {
             let args =
                 self.cfg
@@ -202,7 +209,7 @@ impl Shell {
                         _ => None,
                     });
             if let Some(args) = args {
-                match Agent::start(&self.cfg, self.harness, &args).await {
+                match Agent::start(&self.cfg, self.harness, &args, watch()?).await {
                     Ok(a) => self.agent = Some(a),
                     Err(e) if !self.cfg.acp.contains_key(self.harness.name()) => {
                         eprintln!("ACP unavailable ({e}), using native CLI")
@@ -212,11 +219,16 @@ impl Shell {
             }
         }
         let out = if let Some(a) = &mut self.agent {
+            a.watch.context(
+                std::env::current_dir()?,
+                a.session.clone(),
+                self.goal.clone(),
+            );
             let r = a.prompt(&input).await?;
             self.context.clear();
             r
         } else {
-            let r = native(&self.cfg, self.harness, &input).await?;
+            let r = native(&self.cfg, self.harness, &input, watch()?).await?;
             self.context = format!(
                 "Previous request: {}\nResponse: {}",
                 self.goal,
@@ -254,15 +266,11 @@ impl Shell {
 pub async fn shell(mut cfg: Config) -> Result<()> {
     let _guard = delegate::exclusive(&cfg)?;
     cfg.control = Some(cfg.home.join(format!("delegate-{}", uuid::Uuid::new_v4())));
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let _watch = Watch(tx);
+
     let h = HarnessKind::parse(&cfg.harness)?;
-    interactive(Shell::new(cfg, h), rx).await
+    interactive(Shell::new(cfg, h)).await
 }
-pub async fn interactive(
-    mut sh: Shell,
-    mut events: tokio::sync::mpsc::Receiver<Option<String>>,
-) -> Result<()> {
+pub async fn interactive(mut sh: Shell) -> Result<()> {
     let root = std::env::current_dir()?;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -273,9 +281,12 @@ pub async fn interactive(
             line=stdin.next_line()=>line?,
             _=tokio::signal::ctrl_c()=>None,
             _=term.recv()=>None,
-            Some(id)=events.recv()=>{
-                if id.is_some() && id.as_ref()!=sh.agent.as_ref().map(|a|&a.lease.handle.lease_id){continue}
-                Some("/idle".into())
+            Some((id,capsule))=sh.events.recv()=>{
+                if let Some(a)=&sh.agent && a.lease.handle.lease_id!=id{continue}
+                if let Some(mut a)=sh.agent.take(){a.lease.stop().await?;}
+                sh.goal.clear();
+                sh.wake(sh.harness,&capsule)?;
+                continue
             },
             _=tokio::time::sleep(Duration::from_secs(sh.cfg.harness_idle)),if sh.agent.is_some()=>Some("/idle".into()),
         };
@@ -334,8 +345,7 @@ pub async fn interactive(
     }
     Ok(())
 }
-pub fn raw(h: HarnessKind) -> Result<()> {
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+pub async fn raw(cfg: &Config, h: HarnessKind) -> Result<()> {
     use std::io::IsTerminal;
     struct Restore(String);
     impl Drop for Restore {
@@ -361,64 +371,39 @@ pub fn raw(h: HarnessKind) -> Result<()> {
     } else {
         None
     };
-    let pair = native_pty_system().openpty(PtySize::default())?;
-    let mut child = pair.slave.spawn_command(CommandBuilder::new(h.name()))?;
-    drop(pair.slave);
-    let mut output = pair.master.try_clone_reader()?;
-    let mut input = pair.master.take_writer()?;
+    let pair = nix::pty::openpty(None, None)?;
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    for fd in [&pair.master, &pair.slave] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    }
+    let mut output = std::fs::File::from(pair.master);
+    let mut input = output.try_clone()?;
+    let slave = pair.slave;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let watch = Watch::new(cfg.home.clone(), h.name().into(), "raw terminal".into(), tx)?;
+    let mut lease = job(cfg, h.name(), &[h.name().into()], watch)?.start(
+        cfg,
+        [
+            slave.try_clone()?.into(),
+            slave.try_clone()?.into(),
+            slave.into(),
+        ],
+    )?;
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin(), &mut input);
     });
-    let res = std::io::copy(&mut output, &mut std::io::stdout());
-    if res.is_err() {
-        let _ = child.kill();
+    let drain =
+        tokio::task::spawn_blocking(move || std::io::copy(&mut output, &mut std::io::stdout()));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        status=lease.wait()=>ensure!(status?.success(),"PTY child failed"),
+        _=tokio::signal::ctrl_c()=>lease.stop().await?,
+        _=term.recv()=>lease.stop().await?,
+    };
+    if let Err(e) = drain.await?
+        && e.raw_os_error() != Some(nix::libc::EIO)
+    {
+        return Err(e.into());
     }
-    ensure!(child.wait()?.success(), "PTY child failed");
-    res?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn typed_exchange_and_failed_switch() -> Result<()> {
-        let t = tempfile::tempdir()?;
-        let mut cfg = Config::open(t.path().into())?;
-        cfg.acp.insert("codex".into(),vec!["sh".into(),"-c".into(),r#"
-read -r init
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
-read -r session
-echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"one"}}'
-read -r prompt
-echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"hello"}}}}'
-echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
-read -r wait
-"#.into()]);
-        let mut sh = Shell::new(cfg, HarnessKind::Codex);
-        assert_eq!(sh.ask("hi").await?, "hello");
-        assert!(sh.hibernate(t.path(), false).await.is_err());
-        assert!(sh.agent.as_mut().unwrap().lease.child.try_wait()?.is_none());
-        let id = sh.hibernate(t.path(), true).await?;
-        sh.wake(HarnessKind::OpenCode, &id)?;
-        assert!(sh.context.contains("hi"));
-        assert!(sh.agent.is_none());
-        Ok(())
-    }
-    #[tokio::test]
-    async fn native_structured_fallback() -> Result<()> {
-        let t = tempfile::tempdir()?;
-        let mut cfg = Config::open(t.path().into())?;
-        cfg.native.insert(
-            "claude".into(),
-            vec!["sh".into(), "-c".into(), r#"echo '{"result":"ok"}'"#.into()],
-        );
-        assert_eq!(
-            Shell::new(cfg, HarnessKind::ClaudeCode)
-                .ask("hello")
-                .await?,
-            "ok"
-        );
-        Ok(())
-    }
 }

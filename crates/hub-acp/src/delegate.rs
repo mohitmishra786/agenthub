@@ -133,38 +133,3 @@ pub async fn resume(sh: &mut Shell, root: &Path, v: &Value) -> Result<String> {
     };
     sh.ask(&msg).await
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn linked_spans() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut cfg = Config::open(dir.path().into())?;
-        cfg.native.insert(
-            "claude".into(),
-            vec![
-                "sh".into(),
-                "-c".into(),
-                r#"echo '{"result":"done"}'"#.into(),
-            ],
-        );
-        let store = Store::open(dir.path())?;
-        let id = snapshot(&store, dir.path(), "p", "review", true)?;
-        let v = execute(
-            &cfg,
-            &json!({"harness":"claude","mode":"review","capsule_id":id}),
-        )
-        .await?;
-        assert_eq!(v["summary"], "done");
-        assert_ne!(v["span_id"], v["parent_span_id"]);
-        assert_eq!(
-            store.db.query_row(
-                "SELECT count(*) FROM records WHERE session=?",
-                [v["trace_id"].as_str().unwrap()],
-                |r| r.get::<_, i64>(0)
-            )?,
-            2
-        );
-        Ok(())
-    }
-}

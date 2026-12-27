@@ -1,12 +1,12 @@
 //! Dedicated browser profiles. No implicit installation or user profile attachment.
 use anyhow::{Context, Result, ensure};
 use hub_schema::{Config, private_dir};
+use std::process::Command;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-use tokio::process::Command;
 pub fn root() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)

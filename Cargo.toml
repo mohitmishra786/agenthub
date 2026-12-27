@@ -28,7 +28,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync","time","macros","rt","net","signal","io-util","process","io-std","rt-multi-thread"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", branch = "main" }
+memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
+memcage-lease = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
+memcage-watchdog = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
+memcage-seatbelt = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
 
 hub-schema = { path = "crates/hub-schema" }
 hub-redact = { path = "crates/hub-redact" }
@@ -44,6 +47,11 @@ hub-hook = { path = "crates/hub-hook" }
 # For local co-development, uncomment and set the absolute checkout path.
 # [patch."https://github.com/mohitmishra786/memcage.git"]
 # memcage-core = { path = "/absolute/path/to/memcage/crates/memcage-core" }
+# memcage-lease = { path = "/absolute/path/to/memcage/crates/memcage-lease" }
+# memcage-watchdog = { path = "/absolute/path/to/memcage/crates/memcage-watchdog" }
+# memcage-cache = { path = "/absolute/path/to/memcage/crates/memcage-cache" }
+# memcage-seatbelt = { path = "/absolute/path/to/memcage/crates/memcage-seatbelt" }
+# memcage-microvm = { path = "/absolute/path/to/memcage/crates/memcage-microvm" }
 anyhow = "1"
 regex = "1"
 blake3 = "1"
