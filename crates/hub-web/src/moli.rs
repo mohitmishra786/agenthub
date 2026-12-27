@@ -27,6 +27,41 @@ pub enum Mode {
     Layout,
     Chrome,
 }
+/// Only explicitly local navigations and unbroken local redirects may access loopback.
+async fn permitted_request(
+    cfg: &Config,
+    p: &Value,
+    local: &std::sync::atomic::AtomicBool,
+    local_requests: &mut std::collections::HashSet<String>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let Ok(url) = Url::parse(p["request"]["url"].as_str().unwrap_or_default()) else {
+        return false;
+    };
+    if !fetch::local(&url) && (p["resourceType"] == "Document" || p["resourceType"].is_null()) {
+        local.store(false, Ordering::Release);
+    }
+    let chain_local = p["redirectedRequestId"]
+        .as_str()
+        .is_none_or(|id| local_requests.remove(id));
+    if fetch::validate(cfg, &url, chain_local && local.load(Ordering::Acquire))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if fetch::local(&url)
+        && let Some(id) = p["requestId"].as_str()
+    {
+        // Forgetting a predecessor only makes a redirect more restrictive.
+        if local_requests.len() >= 2048 {
+            local_requests.clear();
+        }
+        local_requests.insert(id.to_owned());
+    }
+    true
+}
+
 pub struct Cdp {
     tx: mpsc::Sender<Value>,
     rx: mpsc::Receiver<Value>,
@@ -50,6 +85,7 @@ impl Cdp {
         let policy = cfg.clone();
         // Keep servicing interception while the caller is idle between tool calls.
         tokio::spawn(async move {
+            let mut local_requests = std::collections::HashSet::<String>::new();
             let mut event_id = 1_000_000_000u64;
             loop {
                 let out = tokio::select! {
@@ -63,9 +99,7 @@ impl Cdp {
                             continue
                         }
                         let p=&v["params"];
-                        let ok=if let Ok(url)=Url::parse(p["request"]["url"].as_str().unwrap_or_default()){
-                            fetch::validate(&policy,&url,local.load(std::sync::atomic::Ordering::Acquire)).await.is_ok()
-                        }else{false};
+                        let ok=permitted_request(&policy,p,&local,&mut local_requests).await;
                         let (method,params)=if ok{("Fetch.continueRequest",json!({"requestId":p["requestId"]}))}
                         else{("Fetch.failRequest",json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}))};
                         event_id+=1;
@@ -330,5 +364,31 @@ impl Worker {
     }
     pub async fn close(&mut self) -> Result<()> {
         self.lease.stop().await
+    }
+}
+
+#[cfg(test)]
+mod interception_tests {
+    use super::*;
+    #[tokio::test]
+    async fn navigation_and_subresource_redirects_revoke_loopback() {
+        for kind in ["Document", "Script"] {
+            let cfg = Config::default();
+            let local = std::sync::atomic::AtomicBool::new(true);
+            let mut chain = std::collections::HashSet::new();
+            for (id, prev, url, expected) in [
+                ("a", None, "http://localhost", true),
+                ("b", Some("a"), "http://127.0.0.1", true),
+                ("c", Some("b"), "https://8.8.8.8", true),
+                ("d", Some("c"), "http://[::1]", false),
+                ("e", None, "http://127.0.0.1", kind == "Script"),
+            ] {
+                let p = json!({"resourceType":kind,"requestId":id,"redirectedRequestId":prev,"request":{"url":url}});
+                assert_eq!(
+                    permitted_request(&cfg, &p, &local, &mut chain).await,
+                    expected
+                );
+            }
+        }
     }
 }

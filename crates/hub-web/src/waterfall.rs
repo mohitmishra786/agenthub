@@ -100,7 +100,7 @@ impl Engine {
         if name == "web_fetch" {
             let k = format!("url:{raw}");
             if let Some(bytes) = Store::open(&self.cfg.home)?.cached(&k)? {
-                return Ok(json!({"text":String::from_utf8(bytes)?,"tier":"cache"}));
+                return Ok(json!({"text":clean(&String::from_utf8(bytes)?),"tier":"cache"}));
             }
             if let Ok((code, html)) = fetch::backend().fetch(&self.cfg, raw).await {
                 if html.contains("cf-chl-") || html.contains("challenges.cloudflare.com") {

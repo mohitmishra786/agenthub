@@ -65,7 +65,9 @@ async fn search_with(
     let q = clean(query);
     let k = format!("search:{q}");
     if let Some(data) = Store::open(&cfg.home)?.cached(&k)? {
-        return Ok(serde_json::from_slice(&data)?);
+        return Ok(serde_json::from_slice(
+            scrub(std::str::from_utf8(&data)?).as_bytes(),
+        )?);
     }
     let mut result = None;
     if let Ok(url) = Url::parse(&q)

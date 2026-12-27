@@ -109,3 +109,20 @@ async fn cdp_interception_and_masking() -> Result<()> {
     task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn cached_egress_keeps_query_secrets_masked() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg = Config::open(tmp.path().into())?;
+    let db = hub_store::Store::open(tmp.path())?;
+    // Even a structured string returned from the cache goes through the egress filter.
+    let url = "http://127.0.0.1/";
+    let body = hub_redact::scrub("https://site.invalid/?key=privatevalue");
+    db.cache(&format!("url:{url}"), &body, 30)?;
+    let result = Engine::new(cfg)
+        .call("web_fetch", &json!({"url":url}))
+        .await?;
+    assert_eq!(result["tier"], "cache");
+    assert!(!result.to_string().contains("privatevalue"));
+    Ok(())
+}

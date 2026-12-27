@@ -2,6 +2,7 @@
 mod activity;
 pub use activity::Activity;
 mod archive;
+mod search;
 mod spans;
 use anyhow::{Result, ensure};
 use hub_redact::{Scrubbed, scrub};
@@ -85,13 +86,14 @@ impl Store {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 3, "database was created by a newer version");
+        ensure!(version <= 4, "database was created by a newer version");
         if version < 2 {
             db.execute_batch(include_str!("v2.sql"))?;
         }
         if version < 3 {
             db.execute_batch(include_str!("v3.sql"))?;
         }
+        search::initialize(&db)?;
         Ok(Self {
             db,
             blobs,
@@ -147,8 +149,8 @@ impl Store {
             }
             let text = rec.payload.as_str();
             tx.execute(
-                "INSERT INTO search(rowid,body) VALUES (?,?)",
-                params![row_id, format!("{} {}", text, terms(text))],
+                "INSERT INTO search(rowid,body,expanded) VALUES (?,?,?)",
+                params![row_id, text, terms(text)],
             )?;
         }
         activity::advance(
@@ -189,14 +191,6 @@ impl Store {
         Ok(
             json!({"by_source":rows,"span_count":self.db.query_row("SELECT count(*) FROM spans",[],|r|r.get::<_,i64>(0))?,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
         )
-    }
-    pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Value>> {
-        let q = query(scrub(text).as_str());
-        if q.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut s=self.db.prepare("SELECT session,origin,blob,ts FROM search JOIN records ON records.id=search.rowid WHERE search MATCH ? ORDER BY rank LIMIT ?")?;
-        Ok(s.query_map(params![q,limit.min(100) as i64],|r|Ok(json!({"session":r.get::<_,String>(0)?,"origin":r.get::<_,String>(1)?,"blob":r.get::<_,String>(2)?,"timestamp":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<_>>()?)
     }
 }
 #[cfg(test)]
