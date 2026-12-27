@@ -1,0 +1,52 @@
+//! Use each owner's sweep and locks. Missing roots are not an invitation to initialize them.
+use anyhow::Result;
+use hub_schema::Config;
+use memcage_cache::{lru, mount::CacheRoot};
+use memcage_lease::{
+    process_group::DEFAULT_GRACE,
+    reaper,
+    store::{LeaseStore, StateDir},
+};
+use serde_json::{Value, json};
+
+pub fn run(days: Option<u32>, dry: bool) -> Result<Value> {
+    let cfg = Config::inspect(Config::location()?)?;
+    let path = StateDir::default_path()?;
+    let mut orphans = json!({"skipped":true});
+    let mut scratch = json!({"skipped":true});
+    if path.join("leases.db").try_exists()? {
+        let state = StateDir::open(path)?;
+        let mut leases = state.store()?;
+        let report = reaper::sweep_orphans(&mut leases, DEFAULT_GRACE, dry)?;
+        let keep = leases
+            .list()?
+            .into_iter()
+            .map(|r| r.handle.lease_id)
+            .filter(|id| !dry || !(report.reaped.contains(id) || report.gone.contains(id)))
+            .collect::<Vec<_>>();
+        let swept = state.sweep_scratch(&keep, dry)?;
+        if !dry {
+            hub_capsule::lease::reconcile(&cfg.home, &leases)?;
+        }
+        orphans = json!({"reaped":report.reaped.len(),"gone":report.gone.len(),
+            "unverified":report.unverified.len(),"supervised":report.supervised.len()});
+        scratch = json!({"removed":swept.len()});
+    }
+    let root = CacheRoot::default_path()?;
+    let cache = if root.try_exists()? {
+        let report = lru::sweep(&CacheRoot::open(&root)?, lru::DEFAULT_CAP_BYTES, dry)?;
+        json!({"cap_bytes":lru::DEFAULT_CAP_BYTES,"total_bytes":report.total_bytes,
+            "evicted":report.evicted.len(),"freed_bytes":report.freed_bytes(),"in_use":report.in_use.len()})
+    } else {
+        json!({"skipped":true})
+    };
+    let present = cfg.home.join("state.db").try_exists()?;
+    let expired = if present {
+        hub_store::Store::open(&cfg.home)?.gc(days.or(cfg.retention_days), dry)?
+    } else {
+        0
+    };
+    Ok(json!({"dry_run":dry,"expired_blobs":expired,
+        "archive":{"skipped":!present,"expired_blobs":expired},
+        "orphans":orphans,"scratch":scratch,"cache":cache}))
+}

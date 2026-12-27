@@ -66,7 +66,7 @@ fn doctor_empty_home_does_not_initialize() -> Result<()> {
         check(&v, "memcage")["detail"]
             .as_str()
             .unwrap()
-            .contains("fallback")
+            .contains("v0.1.0")
     );
     assert!(
         check(&v, "otlp")["detail"]
@@ -74,6 +74,24 @@ fn doctor_empty_home_does_not_initialize() -> Result<()> {
             .unwrap()
             .contains("127.0.0.1:4318")
     );
+    assert_eq!(check(&v, "memcage")["status"], "ok");
+    for name in [
+        "memcage.ri_phys_footprint",
+        "memcage.pressure",
+        "memcage.seatbelt",
+        "memcage.clonefile",
+    ] {
+        if cfg!(target_os = "macos") {
+            assert_eq!(check(&v, name)["status"], "ok");
+        } else {
+            assert!(
+                check(&v, name)["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("UnsupportedPlatform")
+            );
+        }
+    }
     assert_eq!(fs::read_dir(home.path())?.count(), 0);
     Ok(())
 }
@@ -433,5 +451,24 @@ fn doctor_flags_missing_fts5_on_wal_database() -> Result<()> {
     let v = doctor(&mut hub(&home), 1)?;
     assert_eq!(check(&v, "permissions")["status"], "ok");
     assert_eq!(check(&v, "sqlite")["status"], "error");
+    Ok(())
+}
+
+#[test]
+fn doctor_distinguishes_msb_discovery_and_invalid_policy() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let tool = home.path().join("msb");
+    let missing = doctor(hub(&home).env("MEMCAGE_MSB", &tool), 0)?;
+    assert_eq!(check(&missing, "memcage.msb")["status"], "warning");
+    fs::write(&tool, "#!/bin/sh\necho called > invoked\n")?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    let present = doctor(hub(&home).env("MEMCAGE_MSB", &tool), 0)?;
+    assert_eq!(check(&present, "memcage.msb")["status"], "ok");
+    assert!(!home.path().join("invoked").exists());
+    let invalid = doctor(
+        hub(&home).env("AGENTHUB_CONFIG_HARNESS_NETWORK", "bogus"),
+        1,
+    )?;
+    assert_eq!(check(&invalid, "config")["status"], "error");
     Ok(())
 }

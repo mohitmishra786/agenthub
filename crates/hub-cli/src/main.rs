@@ -1,6 +1,7 @@
 //! Command-line entry point for the agenthub.
 
 mod doctor;
+mod gc;
 mod init;
 
 #[path = "../../../benches/suite.rs"]
@@ -106,7 +107,7 @@ enum Command {
         #[arg(long)]
         include_blobs: bool,
     },
-    /// Remove expired records and unreferenced archive bodies.
+    /// Sweep orphan leases, scratch, shared caches and expired archive data.
     Gc {
         #[arg(long)]
         days: Option<u32>,
@@ -273,13 +274,7 @@ fn main() -> anyhow::Result<()> {
                 .export(std::io::stdout().lock(), include_blobs)?
         }
         Some(Command::Gc { days, dry_run }) => {
-            let cfg = Config::load()?;
-            let count =
-                hub_store::Store::open(&cfg.home)?.gc(days.or(cfg.retention_days), dry_run)?;
-            println!(
-                "{}",
-                serde_json::json!({"dry_run":dry_run,"expired_blobs":count})
-            );
+            println!("{}", gc::run(days, dry_run)?);
         }
     }
     Ok(())

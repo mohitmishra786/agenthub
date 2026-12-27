@@ -3,6 +3,7 @@
 use crate::{lease::Stop, snapshot};
 use hub_store::Store;
 use memcage_core::{LeaseHandle, PressureLevel, WatchdogCallback};
+use memcage_watchdog::supervisor::EndReason;
 use std::{
     path::PathBuf,
     sync::{
@@ -47,7 +48,13 @@ impl Watch {
     pub(crate) fn connect(&self, stop: Stop) {
         let _ = self.0.stop.set(stop);
     }
-    pub(crate) fn save(&self, partial: bool) {
+    // A collector error or enforced stop can race (or replace) notification delivery.
+    pub(crate) fn finish(&self, reason: Option<EndReason>) {
+        if matches!(reason, None | Some(EndReason::Enforced(_))) {
+            self.save(true);
+        }
+    }
+    fn save(&self, partial: bool) {
         let mut saved = self.0.saved.lock().unwrap();
         if saved.is_some() {
             return;
@@ -101,19 +108,72 @@ impl WatchdogCallback for Watch {
 mod tests {
     use super::*;
     #[test]
+    fn enforced_outcome_recovers_missing_callback() -> anyhow::Result<()> {
+        use memcage_watchdog::engine::Cause;
+        let dir = tempfile::tempdir()?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = Watch::new(dir.path().into(), "session".into(), "recover".into(), tx)?;
+        let (stop, _) = crate::lease::test_stop();
+        watch.connect(stop);
+        watch.finish(Some(EndReason::Exited));
+        assert!(rx.try_recv().is_err());
+        watch.finish(Some(EndReason::Enforced(Cause::HardLimit)));
+        let (_, id) = rx.try_recv()?;
+        let db = Store::open(dir.path())?;
+        assert_eq!(crate::read(&db, &id)?.goal, "recover");
+        assert!(
+            db.db
+                .query_row("SELECT partial FROM capsules", [], |r| r.get::<_, bool>(0))?
+        );
+        Ok(())
+    }
+    #[test]
     fn pressure_delivery() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let watch = Watch::new(dir.path().into(), "session".into(), "test".into(), tx)?;
-        let (stop, _) = super::super::lease::test_stop();
+        let (stop, stopped) = super::super::lease::test_stop();
         watch.connect(stop);
         watch.on_pressure(PressureLevel::Normal);
         assert!(rx.try_recv().is_err());
         watch.on_pressure(PressureLevel::Critical);
+        stopped.recv_timeout(std::time::Duration::from_secs(5))?;
         watch.save(true);
         let (_, id) = rx.try_recv()?;
         assert_eq!(crate::read(&Store::open(dir.path())?, &id)?.goal, "test");
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn limits_commit_capsule_before_stopping() -> anyhow::Result<()> {
+        let handle = LeaseHandle {
+            lease_id: "test".into(),
+            pid: 1,
+            pgid: 1,
+        };
+        for trigger in ["warning", "soft", "hard"] {
+            let dir = tempfile::tempdir()?;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let watch = Watch::new(dir.path().into(), "session".into(), trigger.into(), tx)?;
+            let (stop, stopped) = crate::lease::test_stop();
+            watch.connect(stop);
+            match trigger {
+                "soft" => watch.on_soft_limit(&handle),
+                "hard" => watch.on_hard_limit(&handle, 123),
+                _ => watch.on_pressure(PressureLevel::Warning),
+            }
+            stopped.recv_timeout(std::time::Duration::from_secs(5))?;
+            let db = Store::open(dir.path())?;
+            let partial: bool = db
+                .db
+                .query_row("SELECT partial FROM capsules", [], |r| r.get(0))?;
+            assert_eq!(partial, trigger == "hard");
+            watch.save(true);
+            let (_, id) = rx.try_recv()?;
+            assert_eq!(crate::read(&db, &id)?.goal, trigger);
+            assert!(rx.try_recv().is_err());
+        }
         Ok(())
     }
 }

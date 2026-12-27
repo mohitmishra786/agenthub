@@ -31,6 +31,68 @@ impl Report {
             self.add(name, "warning", "absent", hint)
         }
     }
+    fn probe<T>(&mut self, name: &str, result: memcage_core::Result<T>, success: &str) {
+        match result {
+            Ok(_) => self.add(name, "ok", success, ""),
+            Err(memcage_core::MemcageError::UnsupportedPlatform) => self.unsupported(name),
+            Err(_) => self.add(
+                name,
+                "error",
+                "Live runtime probe failed",
+                "Check process inspection permissions and the OS version.",
+            ),
+        }
+    }
+    fn unsupported(&mut self, name: &str) {
+        self.add(
+            name,
+            "warning",
+            "UnsupportedPlatform",
+            "Use macOS for native isolation and memory enforcement.",
+        )
+    }
+    fn runtime(&mut self) {
+        use memcage_lease::process;
+        use memcage_watchdog::{footprint, pressure};
+        let identity = process::current().and_then(|_| process::boot_id());
+        self.probe(
+            "memcage",
+            identity,
+            "memcage v0.1.0 POSIX leases active. Process and boot identity verified.",
+        );
+        self.probe(
+            "memcage.ri_phys_footprint",
+            footprint::phys_footprint_bytes(std::process::id() as i32),
+            "Active. Live physical footprint query passed.",
+        );
+        self.probe(
+            "memcage.pressure",
+            pressure::current_level(),
+            "Active. Live VM pressure query passed.",
+        );
+        if cfg!(target_os = "macos") {
+            self.add(
+                "memcage.seatbelt",
+                "ok",
+                "Native policies enabled. Applied at launch only.",
+                "",
+            );
+            self.add("memcage.clonefile","ok","APFS clonefile enabled. Volume support checked on clone, with ordinary-copy fallback.","");
+        } else {
+            self.unsupported("memcage.seatbelt");
+            self.add(
+                "memcage.clonefile",
+                "warning",
+                "UnsupportedPlatform. Ordinary copies enabled.",
+                "Use APFS on macOS for copy-on-write.",
+            );
+        }
+        self.optional(
+            "memcage.msb",
+            memcage_microvm::backend::MsbBackend::locate().is_ok(),
+            "Install msb or set MEMCAGE_MSB and provide an OCI image for --sandbox.",
+        );
+    }
     fn storage(&mut self, home: &Path) {
         match home.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -252,7 +314,33 @@ pub fn run(as_json: bool) {
             !report.errors || home.symlink_metadata()?.is_dir(),
             "unsafe directory"
         );
-        Config::inspect(home)
+        let cfg = Config::inspect(home)?;
+        use memcage_core::{NetworkMode, SandboxProfile};
+        ensure!(
+            matches!(
+                cfg.harness_profile.parse()?,
+                SandboxProfile::Workspace | SandboxProfile::Build
+            ),
+            "invalid profile"
+        );
+        if let Some(net) = &cfg.harness_network {
+            net.parse::<NetworkMode>()?;
+        }
+        ensure!(
+            matches!(
+                cfg.sandbox_network.parse()?,
+                NetworkMode::Deny | NetworkMode::Allow
+            ),
+            "invalid guest network"
+        );
+        ensure!(
+            matches!(
+                cfg.browser_network.parse()?,
+                NetworkMode::Localhost | NetworkMode::Allow
+            ),
+            "invalid browser network"
+        );
+        Ok(cfg)
     });
     match &cfg {
         Ok(_) => report.add(
@@ -270,12 +358,7 @@ pub fn run(as_json: bool) {
     }
     report.tools(&cfg.unwrap_or_default());
     report.port(hub_ingest::OTLP_ADDR.into());
-    report.add(
-        "memcage",
-        "warning",
-        "POSIX process-group fallback. No enforced memory caps or sandbox.",
-        "Use only trusted local workloads.",
-    );
+    report.runtime();
     if as_json {
         println!(
             "{}",

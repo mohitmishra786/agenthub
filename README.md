@@ -5,10 +5,12 @@ Gemini CLI and OpenCode on a 16 GB Apple Silicon Mac. The design keeps one
 harness active, ties session history to code revisions and uses a five-tier
 web/UI engine to avoid keeping a full browser resident.
 
-Agenthub runs on Unix with a POSIX process-group supervisor. Native memory
-pressure monitoring, enforced physical memory caps, Seatbelt and microVMs
-require a future memcage runtime. Current budgets describe intended limits
-and actual idle deadlines. Do not use this fallback to isolate untrusted code.
+[memcage v0.1.0](https://github.com/mohitmishra786/memcage/tree/v0.1.0)
+supervises harnesses and ephemeral browsers. On macOS, Seatbelt controls
+native access and a watchdog samples physical footprint and VM pressure
+every 100 ms. Linux keeps POSIX leases, crash recovery and cancellation.
+Linux native workloads lack filesystem, network and memory enforcement.
+Run trusted native code only there. Real browser launch requires macOS.
 
 Read the [architecture](docs/ARCHITECTURE.md) for the design and the
 [roadmap and benchmarks](docs/ROADMAP_AND_BENCHMARKS.md) for the build order,
@@ -49,7 +51,7 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub attach --raw codex` | Start a wrapped native PTY. This opens a new terminal session. |
 | `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
 | `hub export` | Stream NDJSON. Add `--include-blobs` to include scrubbed bodies. |
-| `hub gc --days 30 --dry-run` | Preview expiry. Stop active writers before running GC. |
+| `hub gc --days 30 --dry-run` | Preview archive expiry, orphan recovery, scratch cleanup and cache eviction. |
 | `hub bench --mock` | Exercise all five scenarios with local browser doubles. |
 
 See the [browser guide](docs/WEB.md) and [benchmark guide](benches/README.md).
@@ -60,7 +62,7 @@ credentials and reachable services.
 ### First run
 
 Run `hub doctor` before onboarding. Missing optional tools, unused search
-providers, a new state directory and the POSIX fallback produce warnings
+providers, a new state directory and platform-gated capabilities produce warnings
 and exit 0. Actionable errors exit 1. The versioned JSON report includes
 `ok` and a `checks` array with a name, status, detail and remediation for each
 check. Provider values are never printed. The OTLP probe checks TCP only.
@@ -76,6 +78,43 @@ It never edits vendor settings. Put `hub` on the harness PATH and start
 to keep stdout a single JSON object. Both can read the cached
 `SessionStart` context without opening SQLite.
 
+### Running isolated workloads
+
+Run from a project directory. The default Workspace policy denies network
+access on macOS. Grant egress with `hub --net allow` for a cloud harness.
+Use absolute paths in `harness_read` and `harness_write` to grant specific
+tool directories. Build mode strips inherited credentials and limits
+networking to localhost by default.
+
+```sh
+hub --profile build --clone
+hub --sandbox registry.example/linux-harness:1 --clone
+hub doctor --json
+hub gc --dry-run
+```
+
+`--clone` creates disposable scratch per lease. APFS supports copy-on-write.
+Other filesystems may need space for a full copy. Changes disappear on
+release. Native one-shot runs print a partial capsule ID for the diff.
+Use a project root free of credentials. Shared Cargo targets are keyed by
+the original workspace. Native cache variables override generated defaults.
+
+`--sandbox IMAGE` requires a working `msb` on PATH or via `MEMCAGE_MSB`
+and an OCI image containing the harness. The guest has no network by
+default. Use `--net allow` to opt in. Budget 512 MiB of additional host
+memory. Missing images or tools fail the request. A guest mounts the
+workspace writable, so add `--clone` for disposable edits. The MCP
+`delegate` tool accepts the same options as `"clone": true` and
+`"sandbox": "registry.example/linux-harness:1"`.
+
+The authoritative lease store is `$MEMCAGE_STATE_DIR/leases.db` (default
+`~/.local/state/memcage/leases.db`). The cache root defaults to
+`~/.cache/memcage` and honors `MEMCAGE_CACHE_DIR`. Stop archive writers
+before GC. Review `hub gc --dry-run` before removing the flag. The report
+separates expired blobs, verified orphans, scratch and shared cache entries.
+The 10 GiB LRU sweep skips locked entries. Dry runs may acquire locks and
+open existing stores. Use `doctor` for strictly read-only inspection.
+
 ### Configuration and privacy
 
 State defaults to `~/.local/share/agenthub`. Set `AGENTHUB_HOME` to a dedicated
@@ -88,6 +127,10 @@ example `AGENTHUB_CONFIG_HARNESS_IDLE=600`. Keep credentials out of config.
 harness = "codex"
 prune = false
 harness_idle = 600
+harness_profile = "workspace"
+# harness_network = "allow"  # for a trusted cloud harness
+sandbox_network = "deny"
+browser_network = "localhost" # use "allow" for remote browser navigation
 moli_idle = 90
 chrome_idle = 60
 
@@ -135,8 +178,8 @@ including `blobs/dicts`, when backing up or restoring.
 ## Workspace map
 
 The 11 libraries and one binary share a [workspace manifest](Cargo.toml).
-Agenthub imports `memcage-core` from the
-[`memcage` main branch](https://github.com/mohitmishra786/memcage/tree/main).
+The six runtime libraries come from the
+[`memcage` v0.1.0 tag](https://github.com/mohitmishra786/memcage/tree/v0.1.0).
 Cargo.lock pins the revision. The dependency runs one way. Isolation, process
 leases and memory pressure supervision belong to memcage.
 
@@ -148,7 +191,7 @@ leases and memory pressure supervision belong to memcage.
 | [hub-adapters](crates/hub-adapters) | Four vendor log parsers and safe post-archive pruning |
 | [hub-ingest](crates/hub-ingest) | Loopback OTLP receiver and incremental log tailer |
 | [hub-trace](crates/hub-trace) | Code anchors over colocated jj/Git and deterministic session cards |
-| [hub-capsule](crates/hub-capsule) | Handoff snapshots, hibernation and wake |
+| [hub-capsule](crates/hub-capsule) | Handoff snapshots, hibernation, leases, isolation and watchdog callbacks |
 | [hub-acp](crates/hub-acp) | ACP multiplexer and wrapped PTY access |
 | [hub-web](crates/hub-web) | Search, Rust fetch, Moli DOM, Moli layout and ephemeral Chrome |
 | [hub-mcp](crates/hub-mcp) | Stdio memory and handoff tools plus five web/UI tools |

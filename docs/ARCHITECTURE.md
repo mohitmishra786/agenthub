@@ -12,9 +12,9 @@ This system replaces that chaos with **two lean Rust assistants**:
 
 1. **`memcage` (Repo 1 — The Security Guard & Power Manager)**
    * Knows **nothing** about AI, prompts, or LLMs. Usable standalone for any Mac coding, build, or sandbox workload.
-   * **Tier 0 (Native Seatbelt):** Runs 90% of work at 100% Apple Silicon speed with 0 MB VM overhead, locking filesystem access to the active repo/cache via macOS kernel policies.
-   * **Tier 1 (Embedded `libkrun` MicroVM):** Runs untrusted code or Linux/OCI images in under 200 ms with hard RAM caps and `MADV_FREE` memory reclamation back to macOS.
-   * **Mach Watchdog & RAII Leases:** Tracks true physical memory (`ri_phys_footprint`) and macOS VM pressure, triggering graceful pre-kill callbacks and guaranteeing **0 orphaned child processes**.
+   * **Tier 0 (Native Seatbelt)** applies a workload-specific macOS policy through the single-threaded launch helper.
+   * **Tier 1 (Linux microVM)** uses the external `msb` backend with an explicit OCI image, guest RAM budget and 512 MiB host allowance.
+   * **Mach watchdog and process leases** track physical memory (`ri_phys_footprint`), VM pressure and process identity. Recovery leaves unverifiable process groups untouched.
 
 2. **`agenthub` (Repo 2 — The Shared Brain, Flight Recorder & Fast Eyes)**
    * Imports `memcage` as a normal versioned Rust dependency.
@@ -64,7 +64,7 @@ flowchart TB
         direction LR
         ROUTER["Two-Tier Router"]
         SEATBELT["Tier 0: macOS Seatbelt<br/>(0 MB overhead, Native Speed)"]
-        MICROVM["Tier 1: libkrun MicroVM<br/>(<200 ms, Hard Cap, MADV_FREE)"]
+        MICROVM["Tier 1: msb MicroVM<br/>(OCI image + 512 MiB host allowance)"]
         WATCHDOG["Mach Watchdog & Leases<br/>(ri_phys_footprint, 0 Orphans)"]
         CACHE["Host Shared LRU Caches<br/>(cargo/uv/pnpm + APFS clonefile)"]
 
@@ -98,6 +98,45 @@ flowchart TB
 ---
 
 ## 3. Core Runtime Flows
+
+### Runtime integration in memcage v0.1.0
+
+The six Git dependencies share the same release tag. `hub-capsule` owns
+the adapter. ACP pipes and raw PTY descriptors are prepared before
+`Lease::spawn_as`. The child starts as `hub __launch` and waits on a pipe
+until its group, owner, boot identity and budget are durably registered.
+This helper enters Seatbelt through memcage before any async runtime starts.
+The parent supervises on a dedicated thread and hands completion to Tokio.
+
+Interactive agents have zero CPU-idle TTL. The shell owns activity-based
+hibernation. On macOS the watchdog samples every 100 ms. Warning pressure
+or 80% of the hard limit requests a capsule before termination. Hard limits
+trigger termination and critical pressure triggers a kill. Emergency saves
+are best effort. The final supervisor outcome covers missed notifications,
+and the adapter deduplicates saves per lease. Linux uses memcage process
+groups, identity checks, cancellation and recovery without Mach or Seatbelt.
+Real GUI launches require Seatbelt.
+
+The Workspace profile defaults to denied networking and permits trusted
+hooks to reach hub state. Build and GuiTier4 default to loopback. Neither
+can read hub state, credential trees or the authoritative lease database.
+Remote navigation needs an explicit browser grant. Moli must advertise
+`--host` before launch. Both CDP listeners use ephemeral IPv4 loopback
+ports and returned endpoints must match. Browser watchdog TTLs run alongside
+activity timers (Moli 90 seconds, Chrome 60 seconds).
+
+`--clone` uses lease scratch, with APFS copy-on-write or ordinary copies.
+The original workspace keys shared caches. Cache locks survive through
+supervision. `--sandbox` mounts the selected workspace and caches with
+guest networking denied by default. Failure to run the requested image
+ends the operation. Delegation keeps the same sequential handoff order.
+
+`hub doctor` probes process identity, Mach footprint and VM pressure
+read-only. Policy application, clone capability on the selected volume
+and VM boot are checked when used. Startup and `hub gc` sweep verified
+orphans through memcage. GC also handles abandoned scratch, unlocked build
+caches above 10 GiB and expired archive data. Legacy hub lease entries
+only protect pruning.
 
 ### Flow A: 16 GB Hibernate-to-Capsule (Switching Harnesses)
 
@@ -152,7 +191,7 @@ memcage/
     ├── memcage-lease/           # POSIX setpgid process groups, SQLite leases, idle TTL & crash sweep
     ├── memcage-watchdog/        # Mach ri_phys_footprint + VM pressure monitor + pre-kill callbacks
     ├── memcage-seatbelt/        # Tier 0: macOS Seatbelt policy compiler + FFI wrapper
-    ├── memcage-microvm/         # Tier 1: embedded libkrun / microsandbox OCI + APFS clonefile
+    ├── memcage-microvm/         # Tier 1: msb OCI backend + APFS clonefile
     ├── memcage-cache/           # Shared host build caches (cargo/uv/pnpm) + LRU disk sweeper
     └── memcage-cli/             # Binary: `memcage run`, `memcage cap`, `memcage ps`, `memcage gc`
 ```
@@ -183,13 +222,18 @@ agenthub/
 ### On-Disk Storage Layout
 ```text
 ~/.local/share/agenthub/         # chmod 0700
-├── state.db                     # SQLite WAL + FTS5 (spans, traces, capsules, URL cache, leases)
+├── state.db                     # SQLite WAL + FTS5 (spans, traces, capsules, URL cache, pruning interlocks)
 ├── blobs/                       # BLAKE3 Zstd cold archive (raw dumps, full DOM spills)
 │   └── dicts/                   # Versioned Zstd JSON dictionaries
 └── config.toml                  # 16 GB profile, API key refs (env/Keychain), harness paths
 
-~/.cache/memcage/                # LRU-capped shared host cache root (e.g., 10 GB max)
-├── cargo-target/                # Shared Rust build artifacts / sccache
+~/.local/state/memcage/          # MEMCAGE_STATE_DIR
+├── leases.db                    # Authoritative process identities and budgets
+└── scratch/                     # Private per-lease workspaces and temporary files
+
+~/.cache/memcage/                # MEMCAGE_CACHE_DIR for the shared build caches
+├── cargo-target/                # Rust targets keyed by workspace
+├── sccache/                     # Compiler cache
 ├── uv/                          # Shared Python cache
 ├── pnpm/                        # Shared JS cache
 └── browsers/                    # Managed moli + chrome-headless-shell binaries & ephemeral profiles
@@ -202,7 +246,7 @@ agenthub/
 | Layer | Winning Choice | Target Footprint / Speed | Rejected Alternatives |
 |---|---|---|---|
 | **Code & Undo** | Colocated `jj` + Git + Seatbelt | 0 MB overhead, 100% native | Turso `agentfs` (beta NFS/Git/Rust bugs) |
-| **Untrusted / Linux** | Embedded `libkrun` (`microsandbox`) | <200 ms boot, `MADV_FREE` reclaim | Docker Desktop (~752 MB tax), Apple `container` (no free-page reporting) |
+| **Untrusted / Linux** | memcage `MsbBackend` | Guest cap + 512 MiB host allowance | Docker Desktop (~752 MB tax), Apple `container` (no free-page reporting) |
 | **Hot Index & Search** | SQLite WAL + FTS5 | <25 MB RSS, 0.07 ms BM25 | DuckDB (single-writer lock breaks multi-process CLI) |
 | **Cold Archive** | BLAKE3 CAS + Zstd (lvl 1–3 + dict) | 510 MB/s write, 1,550 MB/s read | Raw vendor `.jsonl` (30-day Gemini purge, startup RAM leaks) |
 | **Tier 0 Search** | Exa / Parallel Fast (+ Brave / Linkup) | 0 MB local RAM, $0–$5/mo | SearXNG (Google `SG_SS` challenge broke scraping), Firecrawl (7 Docker containers) |

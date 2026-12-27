@@ -166,10 +166,8 @@ impl Job {
                 .name("hub-supervisor".into())
                 .spawn(move || {
                     let result = run(&mut running);
-                    if matches!(result, Ok((_, EndReason::Enforced(_))) | Err(_))
-                        && let Some(w) = watch
-                    {
-                        w.save(true)
+                    if let Some(w) = watch {
+                        w.finish(result.as_ref().ok().map(|(_, reason)| *reason));
                     }
                     if running.get(&key).is_ok_and(|v| v.is_none())
                         && let Err(e) = forget(&home, &key)

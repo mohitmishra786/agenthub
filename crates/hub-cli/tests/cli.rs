@@ -385,3 +385,137 @@ echo '{"result":"vm"}'
     assert!(!home.join("project/host-executed").exists());
     Ok(())
 }
+
+#[test]
+fn gc_skips_missing_roots() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    for args in [&["gc", "--dry-run"][..], &["gc"][..]] {
+        let report = run(t.path(), args)?;
+        for part in ["archive", "orphans", "scratch", "cache"] {
+            assert_eq!(report[part]["skipped"], true);
+        }
+        assert_eq!(t.path().read_dir()?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_respects_live_locks_and_previews_crash_recovery() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path();
+    let mut child = session(home)?;
+    let active = run(home, &["gc", "--dry-run"])?;
+    assert_eq!(active["orphans"]["supervised"], 1);
+    assert_eq!(active["scratch"]["removed"], 0);
+    assert!(active["cache"]["in_use"].as_u64().unwrap() >= 4);
+    assert_eq!(active["cache"]["cap_bytes"], 10_u64 << 30);
+    child.kill()?;
+    child.wait()?;
+    let preview = run(home, &["gc", "--dry-run"])?;
+    assert_eq!(preview["scratch"]["removed"], 1);
+    assert_eq!(count(home)?, 1);
+    assert_eq!(home.join("runtime/scratch").read_dir()?.count(), 1);
+    let swept = run(home, &["gc"])?;
+    assert_eq!(swept["scratch"]["removed"], 1);
+    assert_eq!(swept["cache"]["in_use"], 0);
+    assert_eq!(count(home)?, 0);
+    assert_eq!(home.join("runtime/scratch").read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_footprint_and_vm_pressure() -> Result<()> {
+    assert!(memcage_watchdog::footprint::phys_footprint_bytes(std::process::id() as i32)? > 0);
+    memcage_watchdog::pressure::current_level()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_build_denies_credentials_and_runtime_state() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path().canonicalize()?;
+    fs::create_dir(home.join("project"))?;
+    configure(
+        &home,
+        "claude",
+        "native",
+        r#"
+set -eu
+echo allowed > writable
+for file in .ssh/test .aws/test .gnupg/test Library/Keychains/test runtime/leases.db state/state.db state/blobs/test; do
+    if cat "$HOME/$file" >/dev/null 2>&1; then exit 1; fi
+done
+echo '{"result":"confined"}'
+"#,
+    )?;
+    for dir in [".ssh", ".aws", ".gnupg", "Library/Keychains", "state/blobs"] {
+        let path = home.join(dir);
+        fs::create_dir_all(&path)?;
+        fs::write(path.join("test"), "private")?;
+    }
+    let out = turn(&home, &["--profile", "build"], &home.join("missing"))?;
+    ensure!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "confined");
+    assert_eq!(
+        fs::read_to_string(home.join("project/writable"))?.trim(),
+        "allowed"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_vm_when_configured() -> Result<()> {
+    let Ok(image) = std::env::var("AGENTHUB_TEST_IMAGE") else {
+        return Ok(());
+    };
+    let Ok(msb) = memcage_microvm::backend::MsbBackend::locate() else {
+        eprintln!("VM boot skipped (msb unavailable)");
+        return Ok(());
+    };
+    if image.is_empty() {
+        eprintln!("VM boot skipped (no AGENTHUB_TEST_IMAGE)");
+        return Ok(());
+    }
+    let t = tempfile::tempdir()?;
+    fs::create_dir(t.path().join("project"))?;
+    configure(
+        t.path(),
+        "claude",
+        "native",
+        r#"test "$(uname)" = Linux && echo '{"result":"guest"}'"#,
+    )?;
+    let mut child = hub(t.path())
+        .current_dir(t.path().join("project"))
+        .env("MEMCAGE_MSB", msb.program())
+        .args(["--sandbox", &image])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    writeln!(child.stdin.take().unwrap(), "hello")?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "guest");
+    Ok(())
+}
+
+#[test]
+fn raw_attach_uses_a_leased_pty() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let tool = t.path().join("claude");
+    fs::write(
+        &tool,
+        "#!/bin/sh\ntest -t 0 && test -t 1 && test -t 2 && echo terminal\n",
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    let out = hub(t.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", t.path().display()))
+        .args(["attach", "--raw", "claude"])
+        .output()?;
+    ensure!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "terminal");
+    assert_eq!(count(t.path())?, 0);
+    Ok(())
+}

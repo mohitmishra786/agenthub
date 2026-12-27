@@ -14,6 +14,9 @@ pub fn configure(cfg: &mut Config, dir: &Path) -> Result<()> {
         &path,
         format!(
             r#"#!/bin/sh
+# Both the sandboxed help probe and the CDP server must be unable to open
+# the hub database, even when the path is known.
+if [ "{}" = true ] && ( : < '{}/state/state.db' ) 2>/dev/null; then exit 1; fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) echo "  --host HOST"; exit 0 ;;
@@ -27,6 +30,8 @@ done
 test "$bound" = 1 && test "$port" != 9222 || exit 1
 exec '{}' bench --mock-cdp "$port"
 "#,
+            cfg!(target_os = "macos"),
+            dir.display().to_string().replace('\'', "'\\''"),
             binary.display().to_string().replace('\'', "'\\''")
         ),
     )?;
