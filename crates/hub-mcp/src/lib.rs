@@ -12,7 +12,14 @@ pub const MEMORY_TOOLS: [&str; 5] = [
     "capsule_read",
     "capsule_write",
 ];
-pub struct Server(pub Config);
+pub const WEB_TOOLS: [&str; 5] = [
+    "web_search",
+    "web_fetch",
+    "ui_inspect",
+    "ui_act",
+    "ui_screenshot",
+];
+pub struct Server(pub Config, hub_web::waterfall::Engine);
 pub fn tools() -> Vec<Tool> {
     let string = json!({"type":"string"});
     let integer = json!({"type":"integer"});
@@ -22,7 +29,12 @@ pub fn tools() -> Vec<Tool> {
         ("read_blob","Read scrubbed evidence",json!({"id":string}),"id"),
         ("capsule_read","Read a handoff",json!({"id":string}),"id"),
         ("capsule_write","Save a handoff",json!({"capsule":{"type":"object"},"session":string}),"capsule"),
-    ].into_iter().map(|(n,d,p,r)|Tool::new(n,d,Arc::new(json!({"type":"object","properties":p,"required":[r]}).as_object().unwrap().clone()))).collect()
+        ("web_search","Search the web",json!({"query":string}),"query"),
+        ("web_fetch","Fetch readable text",json!({"url":string}),"url"),
+        ("ui_inspect","Get interactive @e refs",json!({"url":string,"layout":{"type":"boolean"},"reason":string}),"url"),
+        ("ui_act","Batch actions on refs",json!({"actions":{"type":"array","items":{"type":"object","properties":{"op":{"enum":["click","focus","hover","fill","drag"]},"ref":string,"value":string},"required":["op","ref"]}}}),"actions"),
+        ("ui_screenshot","Capture a masked PNG",json!({"url":string,"width":integer,"height":integer}),""),
+    ].into_iter().map(|(n,d,p,r)|Tool::new(n,d,Arc::new(json!({"type":"object","properties":p,"required":if r.is_empty(){vec![]}else{vec![r]}}).as_object().unwrap().clone()))).collect()
 }
 pub fn memory(cfg: &Config, name: &str, v: &Value) -> Result<Value> {
     let db = Store::open(&cfg.home)?;
@@ -77,8 +89,18 @@ impl ServerHandler for Server {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let v = Value::Object(req.arguments.unwrap_or_default());
-        let result = memory(&self.0, &req.name, &v);
+        let result = if WEB_TOOLS.contains(&req.name.as_ref()) {
+            self.1.call(&req.name, &v).await
+        } else {
+            memory(&self.0, &req.name, &v)
+        };
         Ok(match result {
+            Ok(v) if req.name == "ui_screenshot" => {
+                CallToolResult::success(vec![ContentBlock::image(
+                    v["png"].as_str().unwrap_or_default().to_string(),
+                    "image/png",
+                )])
+            }
             Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
             Err(e) => {
                 CallToolResult::error(vec![ContentBlock::text(hub_redact::clean(&e.to_string()))])
@@ -88,16 +110,26 @@ impl ServerHandler for Server {
     }
 }
 pub async fn serve(cfg: Config) -> Result<()> {
-    Server(cfg)
+    let engine = hub_web::waterfall::Engine::new(cfg.clone());
+    Server(cfg, engine.clone())
         .serve(rmcp::transport::stdio())
         .await?
         .waiting()
         .await?;
-    Ok(())
+    engine.shutdown().await
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_schema_budget() {
+        let web: Vec<_> = tools()
+            .into_iter()
+            .filter(|t| WEB_TOOLS.contains(&t.name.as_ref()))
+            .collect();
+        assert_eq!(web.len(), 5);
+        assert!(serde_json::to_vec(&web).unwrap().len() <= 2000);
+    }
     #[test]
     fn round_trip() -> Result<()> {
         let t = tempfile::tempdir()?;

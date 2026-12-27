@@ -1,4 +1,4 @@
-//! Command-line entry point for the agenthub scaffold.
+//! Command-line entry point for the agenthub.
 
 use clap::{Parser, Subcommand};
 
@@ -42,6 +42,11 @@ enum Command {
     },
     /// Show cross-harness statistics.
     Stats,
+    /// Install a trusted local moli or chrome-headless-shell binary.
+    Setup {
+        name: String,
+        binary: std::path::PathBuf,
+    },
     /// Run the local 16 GB benchmark suite.
     Bench,
 }
@@ -105,6 +110,7 @@ fn main() -> anyhow::Result<()> {
         )?)?,
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(cfg))?,
         None => runtime()?.block_on(hub_acp::shell(cfg))?,
+        Some(Command::Setup { name, binary }) => hub_web::chrome::install(&name, &binary)?,
         Some(Command::Bench) => anyhow::bail!("benchmarks require the browser engine"),
     }
     Ok(())

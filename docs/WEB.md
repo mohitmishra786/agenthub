@@ -1,0 +1,60 @@
+# Web and UI tools
+
+Run `hub mcp` as a stdio server. Each server owns a browser slot. Calls to
+inspect and act on a page must use the same server. A new navigation retires
+the previous context. Separate MCP processes have separate lifetimes.
+
+| Tool | Example arguments |
+| --- | --- |
+| `web_search` | `{"query":"sqlite wal checkpoint"}` |
+| `web_fetch` | `{"url":"https://example.org/"}` |
+| `ui_inspect` | `{"url":"http://127.0.0.1:3000","layout":true}` |
+| `ui_act` | `{"actions":[{"op":"fill","ref":"@e1","value":"test"},{"op":"click","ref":"@e2"}]}` |
+| `ui_screenshot` | `{"url":"http://127.0.0.1:3000","width":1440,"height":900}` |
+
+Inspect returns compact references and a scrubbed DOM blob ID for `read_blob`.
+Use layout mode for hit testing, hover and geometry. Pass `reason` such as
+`animation`, `iframe` or `webfont` to select Chrome. A screenshot without
+a URL targets the current page. Use an explicit URL for a fresh layout
+navigation. Ref IDs belong to the current document and can change after actions.
+
+## Setup
+
+Install trusted browser distributions independently. Set absolute paths under
+`[browsers]` in config.toml, put the executables on PATH or use the cache
+at `~/.cache/memcage/browsers/`. For a standalone binary, run
+`hub setup moli /absolute/path/to/moli`. For Chrome distributions requiring
+adjacent resources, point config at the intact installation.
+
+```toml
+sensitive_domains = ["billing.example.org"]
+providers = ["exa", "parallel", "brave", "linkup"]
+timeout_secs = 15
+cache_secs = 3600
+
+[browsers]
+moli = "/opt/moli/bin/moli"
+chrome-headless-shell = "/opt/chrome-headless-shell/chrome-headless-shell"
+
+[keychain]
+exa = "agenthub-exa"
+```
+
+Set provider credentials outside config using `EXA_API_KEY`,
+`PARALLEL_API_KEY`, `BRAVE_API_KEY` or `LINKUP_API_KEY`. On macOS,
+Keychain entries are looked up by service name. Provider endpoint overrides
+under `[provider_urls]` receive credentials, so use only trusted endpoints.
+
+## Boundaries
+
+HTTP fetch checks DNS and pins each connection, including redirect hops.
+Local development requires an explicit loopback URL. Configure individual
+private LAN addresses through `allow_private`. Browser interception checks
+requested destinations through CDP. A browser performs its own DNS resolution.
+Do not treat this application-level filter as network isolation.
+
+Profiles are temporary. Screenshots remain in memory and are returned to the
+caller as PNG content. The capture guard masks form fields and frames and
+denies sensitive domains. Mark additional private elements with
+`data-sensitive`. Text painted into a canvas or unrelated page content can
+still disclose information. Keep confidential domains on the denylist.

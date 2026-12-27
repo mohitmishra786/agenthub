@@ -17,7 +17,8 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target aarch64-apple-darwin -p hub-cli
+      - run: command -v cmake || brew install cmake
+      - run: cargo build --release --target aarch64-apple-darwin -p hub-cli --features wreq-impersonate
       - uses: actions/upload-artifact@v4
         with:
           name: hub-aarch64-apple-darwin

@@ -11,6 +11,7 @@ name = "hub"
 path = "src/main.rs"
 
 [dependencies]
+hub-web.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -26,3 +27,6 @@ hub-schema.workspace = true
 hub-store.workspace = true
 hub-trace.workspace = true
 tracing.workspace = true
+
+[features]
+wreq-impersonate = ["hub-web/wreq-impersonate"]

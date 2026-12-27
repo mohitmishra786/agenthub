@@ -1,18 +1,326 @@
-//! Tiers 2 and 3 share an ephemeral Moli CDP pool with optional layout.
-
-use crate::{Browser, Page};
-use hub_schema::HubError;
-use std::time::Duration;
+//! Flattened CDP sessions for ephemeral Moli and Chrome contexts.
+use crate::{chrome, fetch};
+use anyhow::{Context, Result, ensure};
+use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, NavigateParams};
+use futures_util::{SinkExt, StreamExt};
+use hub_capsule::lease::{Lease, Posix, Supervisor};
+use hub_schema::Config;
+use memcage_core::MemoryBudget;
+use reqwest::Url;
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    process::Command,
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 pub const RECYCLE_AFTER_CONTEXTS: u32 = 25;
 pub const H2_TIMEOUT: Duration = Duration::from_secs(15);
-
-pub struct MoliPool {
-    pub layout: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Dom,
+    Layout,
+    Chrome,
 }
-
-impl Browser for MoliPool {
-    fn navigate(&self, _: &str) -> Result<Page, HubError> {
-        Err(HubError::msg("Moli CDP"))
+pub struct Cdp {
+    tx: mpsc::Sender<Value>,
+    rx: mpsc::Receiver<Value>,
+    seq: u64,
+    session: Option<String>,
+    cfg: Arc<Config>,
+    allow_local: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Cdp {
+    pub async fn connect(cfg: Arc<Config>, ws: &str) -> Result<Self> {
+        let url = Url::parse(ws)?;
+        ensure!(
+            url.scheme() == "ws" && fetch::local(&url),
+            "CDP must use local WebSocket"
+        );
+        let (mut socket, _) = connect_async(ws).await?;
+        let (tx, mut commands) = mpsc::channel::<Value>(8);
+        let (results, rx) = mpsc::channel(8);
+        let allow_local = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local = allow_local.clone();
+        let policy = cfg.clone();
+        // Keep servicing interception while the caller is idle between tool calls.
+        tokio::spawn(async move {
+            let mut event_id = 1_000_000_000u64;
+            loop {
+                let out = tokio::select! {
+                    command=commands.recv()=>match command{Some(c)=>c,None=>break},
+                    msg=socket.next()=>{
+                        let Some(Ok(msg))=msg else{break};
+                        let Message::Text(text)=msg else{continue};
+                        let Ok(v)=serde_json::from_str::<Value>(&text) else{break};
+                        if v["method"]!="Fetch.requestPaused"{
+                            if v["id"].as_u64().is_some_and(|i|i<1_000_000_000)&&results.send(v).await.is_err(){break}
+                            continue
+                        }
+                        let p=&v["params"];
+                        let ok=if let Ok(url)=Url::parse(p["request"]["url"].as_str().unwrap_or_default()){
+                            fetch::validate(&policy,&url,local.load(std::sync::atomic::Ordering::Acquire)).await.is_ok()
+                        }else{false};
+                        let (method,params)=if ok{("Fetch.continueRequest",json!({"requestId":p["requestId"]}))}
+                        else{("Fetch.failRequest",json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}))};
+                        event_id+=1;
+                        json!({"id":event_id,"sessionId":v["sessionId"],"method":method,"params":params})
+                    }
+                };
+                if socket
+                    .send(Message::Text(out.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            tx,
+            rx,
+            seq: 0,
+            session: None,
+            cfg,
+            allow_local,
+        })
+    }
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.seq += 1;
+        let mut request = json!({"id":self.seq,"method":method,"params":params});
+        if let Some(session) = &self.session {
+            request["sessionId"] = json!(session);
+        }
+        self.tx
+            .send(request)
+            .await
+            .map_err(|_| anyhow::anyhow!("CDP disconnected"))?;
+        while let Some(v) = self.rx.recv().await {
+            if v["id"] == self.seq {
+                ensure!(v.get("error").is_none(), "{method} failed");
+                return Ok(v["result"].clone());
+            }
+        }
+        anyhow::bail!("CDP disconnected")
+    }
+    pub async fn eval(&mut self, expression: &str) -> Result<Value> {
+        let v = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":expression,"returnByValue":true,"awaitPromise":true}),
+            )
+            .await?;
+        ensure!(
+            v.get("exceptionDetails").is_none(),
+            "page evaluation failed"
+        );
+        Ok(v["result"]["value"].clone())
+    }
+    pub async fn capture(&mut self) -> Result<String> {
+        let url = Url::parse(
+            self.eval("location.href")
+                .await?
+                .as_str()
+                .context("missing current URL")?,
+        )?;
+        ensure!(
+            !chrome::sensitive(&self.cfg, &url),
+            "capture forbidden on sensitive domain"
+        );
+        ensure!(
+            self.eval(include_str!("mask.js")).await? == true,
+            "sensitive fields could not be masked"
+        );
+        let data = self
+            .call(
+                "Page.captureScreenshot",
+                serde_json::to_value(CaptureScreenshotParams::default())?,
+            )
+            .await;
+        let _ = self
+            .eval("document.getElementById('__hub_mask')?.remove()")
+            .await;
+        let after = self.eval("location.href").await?;
+        ensure!(after == url.as_str(), "navigation during screenshot");
+        Ok(data?["data"].as_str().context("missing PNG")?.to_string())
+    }
+    pub async fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":height,"deviceScaleFactor":1,"mobile":width<600}),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn open(&mut self, url: &Url) -> Result<String> {
+        self.allow_local
+            .store(fetch::local(url), std::sync::atomic::Ordering::Release);
+        fetch::validate(&self.cfg, url, fetch::local(url)).await?;
+        self.session = None;
+        let ctx = self
+            .call(
+                "Target.createBrowserContext",
+                json!({"disposeOnDetach":true}),
+            )
+            .await?;
+        let context = ctx["browserContextId"]
+            .as_str()
+            .context("missing context")?;
+        let target = self
+            .call(
+                "Target.createTarget",
+                json!({"url":"about:blank","browserContextId":context}),
+            )
+            .await?;
+        let attach = self
+            .call(
+                "Target.attachToTarget",
+                json!({"targetId":target["targetId"],"flatten":true}),
+            )
+            .await?;
+        self.session = Some(
+            attach["sessionId"]
+                .as_str()
+                .context("missing session")?
+                .into(),
+        );
+        self.call(
+            "Fetch.enable",
+            json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
+        )
+        .await?;
+        self.call("Page.enable", json!({})).await?;
+        let nav = self
+            .call(
+                "Page.navigate",
+                serde_json::to_value(NavigateParams::new(url.as_str()))?,
+            )
+            .await?;
+        ensure!(!nav["errorText"].is_string(), "navigation failed");
+        loop {
+            if self
+                .eval("location.href !== 'about:blank' && document.readyState !== 'loading'")
+                .await?
+                == true
+            {
+                break;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+        Ok(context.into())
+    }
+}
+pub struct Worker {
+    pub cdp: Cdp,
+    pub mode: Mode,
+    pub count: u32,
+    pub last: Instant,
+    lease: Lease,
+    context: Option<String>,
+    _profile: tempfile::TempDir,
+}
+impl Worker {
+    pub async fn launch(cfg: Arc<Config>, mode: Mode) -> Result<Self> {
+        let dir = chrome::root()?;
+        hub_schema::private_dir(&dir)?;
+        let profile = tempfile::tempdir_in(&dir)?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let (mut cmd, mb, ttl) = if mode == Mode::Chrome {
+            (
+                chrome::command(&cfg, port, profile.path())?,
+                cfg.chrome_mb,
+                cfg.chrome_idle,
+            )
+        } else {
+            let mut cmd = Command::new(chrome::discover(&cfg, "moli")?);
+            cmd.args(["serve", "--port", &port.to_string()]);
+            if mode == Mode::Layout {
+                cmd.arg("--layout");
+            }
+            (cmd, cfg.moli_mb, cfg.moli_idle)
+        };
+        let mut lease = Posix.spawn(
+            &mut cmd,
+            &cfg,
+            "browser",
+            MemoryBudget {
+                soft_limit_mb: mb * 3 / 4,
+                hard_limit_mb: mb,
+                idle_ttl_secs: ttl,
+            },
+        )?;
+        if let Some(mut out) = lease.child.stdout.take() {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+            });
+        }
+        let addr = format!("http://127.0.0.1:{port}/json/version");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let ws = loop {
+            ensure!(
+                lease.child.try_wait()?.is_none(),
+                "browser exited before CDP ready"
+            );
+            if let Ok(resp) = client.get(&addr).send().await
+                && let Ok(v) = resp.json::<Value>().await
+                && let Some(ws) = v["webSocketDebuggerUrl"].as_str()
+            {
+                break ws.to_string();
+            }
+            sleep(Duration::from_millis(25)).await;
+        };
+        ensure!(Url::parse(&ws)?.port() == Some(port), "unexpected CDP port");
+        let cdp = Cdp::connect(cfg, &ws).await?;
+        if mode == Mode::Chrome {
+            // Check compatibility with the Chrome protocol before opening a context.
+            let (browser, mut events) = chromiumoxide::Browser::connect(&ws).await?;
+            let handler = tokio::spawn(async move { while events.next().await.is_some() {} });
+            let version = browser.version().await;
+            handler.abort();
+            version?;
+        }
+        Ok(Self {
+            cdp,
+            mode,
+            count: 0,
+            last: Instant::now(),
+            lease,
+            context: None,
+            _profile: profile,
+        })
+    }
+    pub async fn navigate(&mut self, url: &Url) -> Result<()> {
+        if let Some(id) = self.context.take() {
+            self.cdp.session = None;
+            self.cdp
+                .call(
+                    "Target.disposeBrowserContext",
+                    json!({"browserContextId":id}),
+                )
+                .await?;
+        }
+        self.count += 1;
+        self.context = Some(timeout(H2_TIMEOUT, self.cdp.open(url)).await??);
+        self.last = Instant::now();
+        Ok(())
+    }
+    pub fn expired(&self) -> bool {
+        self.last.elapsed().as_secs() >= self.lease.budget.idle_ttl_secs
+    }
+    pub fn pid(&self) -> i32 {
+        self.lease.handle.pid
+    }
+    pub async fn close(&mut self) -> Result<()> {
+        self.lease.stop().await
     }
 }

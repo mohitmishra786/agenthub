@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hub-web.workspace = true
 hub-capsule.workspace = true
 hub-schema.workspace = true
 hub-store.workspace = true

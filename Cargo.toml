@@ -51,3 +51,4 @@ zstd = "0.13"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
 toml = "1"
+hub-web = { path = "crates/hub-web" }
