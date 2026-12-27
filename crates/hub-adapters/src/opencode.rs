@@ -25,21 +25,22 @@ pub fn read(
         format!("file:{uri}?immutable=1&mode=ro"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    let mut stmt = match db.prepare(
-        "SELECT rowid,session_id,data FROM message WHERE rowid>? ORDER BY rowid LIMIT 1000",
-    ) {
-        Ok(s) => s,
-        Err(rusqlite::Error::SqliteFailure(_, Some(msg))) if msg.starts_with("no such") => {
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    let compatible:bool=db.query_row("SELECT count(*)=2 FROM pragma_table_info('message') WHERE name IN ('session_id','data') AND EXISTS (SELECT 1 FROM pragma_table_list WHERE name='message' AND type='table' AND wr=0)",[],|r|r.get(0))?;
+    if !compatible {
+        return Ok(());
+    }
+    let mut stmt = db.prepare("SELECT rowid,session_id,data FROM message WHERE rowid>? AND typeof(session_id)='text' AND typeof(data)='text' ORDER BY rowid LIMIT 1000")?;
     let mut rows = stmt.query([after])?;
     while let Some(row) = rows.next()? {
-        let mut data: Value =
-            serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
+        let (Ok(session), Ok(text)) = (row.get::<_, String>(1), row.get::<_, String>(2)) else {
+            continue;
+        };
+        let Ok(mut data) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
         if let Some(obj) = data.as_object_mut() {
-            obj.insert("session_id".into(), row.get::<_, String>(1)?.into());
+            obj.insert("session_id".into(), session.into());
             visit(row.get(0)?, data.to_string())?
         }
     }

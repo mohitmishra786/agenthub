@@ -92,11 +92,16 @@ impl Store {
     pub fn export(&self, mut writer: impl Write, include_blobs: bool) -> Result<()> {
         let mut stmt = self
             .db
-            .prepare("SELECT origin,session,tin,tout,ts,blob,hits FROM records ORDER BY id")?;
+            .prepare("SELECT origin,session,tin,tout,ts,blob,hits,activity_key,parent_session,turn_id,state FROM records LEFT JOIN activities ON record_id=id ORDER BY id")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id = r.get::<_, String>(5)?;
             let mut obj = json!({"origin":r.get::<_,String>(0)?,"session":r.get::<_,String>(1)?,"tokens_in":r.get::<_,i64>(2)?,"tokens_out":r.get::<_,i64>(3)?,"timestamp":r.get::<_,i64>(4)?,"blob_hash":id,"redactions":serde_json::from_str::<Value>(&r.get::<_,String>(6)?)?});
+            for key in ["activity_key", "parent_session", "turn_id", "state"] {
+                if let Some(value) = r.get::<_, Option<String>>(key)? {
+                    obj[key] = Value::String(value);
+                }
+            }
             if include_blobs {
                 obj["body"] = Value::String(String::from_utf8(self.get(&id)?)?)
             }

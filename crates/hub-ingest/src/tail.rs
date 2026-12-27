@@ -1,9 +1,10 @@
 use anyhow::{Result, ensure};
-use hub_adapters::{opencode, parse, pruner};
-use hub_redact::scrub;
+use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner};
+use hub_redact::{clean, scrub};
 use hub_schema::{Config, HarnessKind};
-use hub_store::{Record, Store, hash};
-use rusqlite::OptionalExtension;
+use hub_store::{Activity, Record, Store, hash};
+use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -13,17 +14,10 @@ use std::{
 
 pub fn scan(cfg: &Config, dry: bool) -> Result<()> {
     let db = Store::open(&cfg.home)?;
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    for (kind, default) in [
-        (HarnessKind::ClaudeCode, ".claude/projects"),
-        (HarnessKind::Codex, ".codex/sessions"),
-        (HarnessKind::GeminiCli, ".gemini/tmp"),
-        (HarnessKind::OpenCode, ".local/share/opencode/opencode.db"),
-    ] {
-        let defaults = vec![home.join(default)];
-        for root in cfg.logs.get(kind.name()).unwrap_or(&defaults) {
+    for kind in discovery::HARNESSES {
+        for root in discovery::roots(cfg, kind) {
             if root.try_exists()? {
-                visit(&db, kind, root, cfg.prune, dry, 0)?;
+                visit(&db, kind, &root, cfg, dry, 0)?;
             }
         }
     }
@@ -33,44 +27,177 @@ fn visit(
     store: &Store,
     kind: HarnessKind,
     path: &Path,
-    prune: bool,
+    cfg: &Config,
     dry: bool,
     depth: u8,
 ) -> Result<()> {
     let m = path.symlink_metadata()?;
     if m.is_dir() && depth < 10 {
         for entry in fs::read_dir(path)?.flatten() {
-            if visit(store, kind, &entry.path(), prune, dry, depth + 1).is_err() {
+            if visit(store, kind, &entry.path(), cfg, dry, depth + 1).is_err() {
                 eprintln!("{}: skipped unreadable or invalid log", kind.name());
             }
         }
-    } else if m.is_file() {
-        let ext = path
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or_default();
-        if ext == "jsonl"
-            || (kind == HarnessKind::GeminiCli
-                && ext == "json"
-                && path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .starts_with("session-"))
-            || (kind == HarnessKind::OpenCode && ext == "db")
-        {
-            tail(store, kind, path, prune, dry)?;
-        }
+    } else if m.is_file() && discovery::accepts(kind, path, cfg.logs.contains_key(kind.name())) {
+        tail(store, kind, path, cfg.prune, dry)?;
     }
     Ok(())
 }
+
+struct Log<'a> {
+    db: &'a Store,
+    kind: HarnessKind,
+    source: String,
+    file: String,
+    session: String,
+    parent: Option<String>,
+    line: i64,
+}
+impl Log<'_> {
+    fn invalid(&self, off: i64, class: &str) -> Result<()> {
+        // A stable path fingerprint identifies the file without leaking project names.
+        eprintln!(
+            "{} file={} line={} class={class}",
+            self.kind.name(),
+            self.file,
+            self.line
+        );
+        self.db.flag_corrupt(
+            &self.source,
+            off,
+            self.line,
+            &self.session,
+            &self.file,
+            class,
+        )
+    }
+    fn ingest(&mut self, off: i64, text: &str) -> Result<()> {
+        self.line += 1;
+        let payload = scrub(text);
+        let v = match serde_json::from_str::<Value>(payload.as_str()) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => return self.invalid(off, "not_object"),
+            Err(_) => return self.invalid(off, "invalid_json"),
+        };
+        let u = parse(self.kind, &payload);
+        if !u.session.is_empty() {
+            self.session = u.session;
+        }
+        let mut turn = (None, None);
+        let key = match self.kind {
+            HarnessKind::Codex => {
+                turn = codex::turn(&v);
+                if let Some(id) = v["id"]
+                    .as_str()
+                    .or_else(|| v["event_id"].as_str())
+                    .filter(|id| !id.is_empty())
+                {
+                    format!("codex:{}:{id}", self.session)
+                } else {
+                    format!("codex:{}:{}", self.file, self.line)
+                }
+            }
+            HarnessKind::GeminiCli => format!("gemini:{}:{}", self.session, gemini::identity(&v)),
+            _ => format!("{}:{off}", self.source),
+        };
+        self.db.append_activity(
+            Record {
+                source: &self.source,
+                offset: off,
+                origin: self.kind.name(),
+                session: &self.session,
+                tokens_in: u.input,
+                tokens_out: u.output,
+                payload: &payload,
+            },
+            Activity {
+                key: &hash(key.as_bytes()),
+                line: self.line,
+                parent_session: self.parent.as_deref(),
+                turn_id: turn.0,
+                state: turn.1,
+            },
+        )
+    }
+    fn blocked(&self) -> Result<bool> {
+        Ok(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM leases)
+            OR EXISTS(SELECT 1 FROM corruptions WHERE source=?1 OR file=?2)
+            OR EXISTS(SELECT 1 FROM turn_states WHERE session IN (SELECT session FROM records WHERE source=?1)
+                AND state IN ('incomplete','unknown'))",params![self.source,self.file],|r|r.get(0))?)
+    }
+    fn prune(&self, p: &Path, meta: &fs::Metadata, dry: bool) -> Result<()> {
+        let committed = self.db.checkpoint(&self.source)? as u64;
+        if !pruner::eligible(p, meta, committed, false)? || self.blocked()? {
+            return Ok(());
+        }
+        let mut pos = 0i64;
+        let mut reader = BufReader::new(fs::File::open(p)?);
+        let mut bytes = Vec::new();
+        while let Some(n) = read_complete(&mut reader, &mut bytes)? {
+            ensure!(n <= MAX_LINE, "oversized record");
+            pos += n as i64;
+            let id: String = self.db.db.query_row(
+                "SELECT blob FROM records WHERE source=? AND off=?",
+                params![self.source, pos],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                serde_json::from_slice::<Value>(&bytes)?.is_object()
+                    && self.db.get(&id)? == scrub(std::str::from_utf8(&bytes)?).as_bytes(),
+                "log changed since archival"
+            );
+        }
+        ensure!(pos as u64 == committed, "partial archive");
+        if dry {
+            eprintln!("would prune archived source {}", self.source);
+        } else {
+            // Serialize the final lease check with lease registration.
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.db.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if pruner::eligible(p, meta, committed, self.blocked()?)? {
+                fs::remove_file(p)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+}
+
+const MAX_LINE: usize = 4 * 1024 * 1024;
+/// Drain even an oversized record with bounded memory. Never commit a partial tail.
+fn read_complete(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<Option<usize>> {
+    bytes.clear();
+    let mut n = reader.take(MAX_LINE as u64 + 1).read_until(b'\n', bytes)?;
+    if !bytes.ends_with(b"\n") {
+        if n <= MAX_LINE {
+            return Ok(None);
+        }
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let end = buf.iter().position(|b| *b == b'\n');
+            let size = end.map_or(buf.len(), |i| i + 1);
+            reader.consume(size);
+            n += size;
+            if end.is_some() {
+                break;
+            }
+        }
+    }
+    Ok(Some(n))
+}
+
 pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> Result<()> {
     let mut file = fs::File::open(p)?;
     let meta = file.metadata()?;
-    // APFS may backdate birth time when mtime is moved earlier. Use a
-    // stable prefix of the first complete record to distinguish inode reuse.
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    // Retain v1/v2 source identity, including the first complete record prefix.
     let mut prefix = Vec::new();
-    if p.extension().is_some_and(|s| s == "jsonl") {
+    if ext == "jsonl" {
         BufReader::new(file.by_ref().take(4096)).read_until(b'\n', &mut prefix)?;
     }
     let source = hash(
@@ -84,34 +211,60 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
         .as_bytes(),
     );
     let mut offset = store.checkpoint(&source)?;
-    let mut prior_session:Option<String>=store.db.query_row("SELECT session FROM records WHERE source=? AND session!=source ORDER BY off DESC LIMIT 1",[&source],|r|r.get(0)).optional()?;
-    let mut ingest = |off: i64, line: &str| -> Result<()> {
-        let payload = scrub(line);
-        let u = parse(h, &payload);
-        if !u.session.is_empty() {
-            prior_session = Some(u.session);
+    let position = store
+        .db
+        .query_row(
+            "SELECT line,session FROM log_positions WHERE source=?",
+            [&source],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (line, prior) = if let Some(pos) = position {
+        pos
+    } else {
+        let prior = store
+            .db
+            .query_row(
+                "SELECT session FROM records WHERE source=? ORDER BY off DESC LIMIT 1",
+                [&source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut line = 0;
+        if ext == "jsonl" && offset > 0 {
+            file.rewind()?;
+            let mut old = BufReader::new(file.by_ref().take(offset as u64));
+            while old.skip_until(b'\n')? > 0 {
+                line += 1;
+            }
         }
-        let session = prior_session.as_deref().unwrap_or(&source);
-        store.append(Record {
-            source: &source,
-            offset: off,
-            origin: h.name(),
-            session,
-            tokens_in: u.input,
-            tokens_out: u.output,
-            payload: &payload,
-        })?;
-        Ok(())
+        (line, prior.unwrap_or_else(|| source.clone()))
     };
-    if p.extension().is_some_and(|s| s == "db") {
-        return opencode::read(p, offset, |i, v| ingest(i, &v));
+    let mut log = Log {
+        db: store,
+        kind: h,
+        source,
+        file: hash(p.canonicalize()?.as_os_str().as_encoded_bytes()),
+        session: prior,
+        parent: if h == HarnessKind::ClaudeCode {
+            claude::parent_session(p)
+        } else {
+            None
+        },
+        line,
+    };
+    if ext == "db" {
+        return opencode::read(p, offset, |i, v| log.ingest(i, &v));
     }
-    if p.extension().is_some_and(|s| s == "json") {
+    if ext == "json" {
         ensure!(meta.len() < 32 * 1024 * 1024, "session too large");
-        let v: serde_json::Value = serde_json::from_reader(file)?;
-        if let Some(a) = v["messages"].as_array() {
-            for (i, m) in a.iter().enumerate().skip(offset as usize) {
-                ingest(i as i64 + 1, &m.to_string())?
+        let v: Value = serde_json::from_reader(file)?;
+        if let Some(id) = v["sessionId"].as_str().or_else(|| v["session_id"].as_str()) {
+            log.session = clean(id);
+        }
+        if let Some(messages) = v["messages"].as_array() {
+            for (i, m) in messages.iter().enumerate().skip(offset as usize) {
+                log.ingest(i as i64 + 1, &m.to_string())?;
             }
         }
         return Ok(());
@@ -119,46 +272,21 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
     ensure!(meta.len() >= offset as u64, "log truncated");
     file.seek(SeekFrom::Start(offset as u64))?;
     let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader
-            .by_ref()
-            .take(4 * 1024 * 1024 + 1)
-            .read_line(&mut line)?;
-        if n == 0 || !line.ends_with('\n') {
-            break;
-        }
+    let mut bytes = Vec::new();
+    while let Some(n) = read_complete(&mut reader, &mut bytes)? {
         offset += n as i64;
-        ingest(offset, &line)?;
+        if n > MAX_LINE {
+            log.line += 1;
+            log.invalid(offset, "oversized")?;
+        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+            log.ingest(offset, text)?;
+        } else {
+            log.line += 1;
+            log.invalid(offset, "invalid_utf8")?;
+        }
     }
     if prune {
-        let active = store
-            .db
-            .query_row("SELECT EXISTS(SELECT 1 FROM leases)", [], |r| r.get(0))?;
-        if pruner::eligible(p, &meta, store.checkpoint(&source)? as u64, active)? {
-            // Re-read every line and compare with the committed, verified blob.
-            let mut pos = 0i64;
-            for line in BufReader::new(fs::File::open(p)?).split(b'\n') {
-                let mut bytes = line?;
-                bytes.push(b'\n');
-                pos += bytes.len() as i64;
-                let id: String = store.db.query_row(
-                    "SELECT blob FROM records WHERE source=? AND off=?",
-                    rusqlite::params![source, pos],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    store.get(&id)? == scrub(std::str::from_utf8(&bytes)?).as_bytes(),
-                    "log changed since archival"
-                );
-            }
-            if dry {
-                eprintln!("would prune archived source {source}");
-            } else if pruner::eligible(p, &meta, pos as u64, active)? {
-                fs::remove_file(p)?;
-            }
-        }
+        log.prune(p, &meta, dry)?;
     }
     Ok(())
 }

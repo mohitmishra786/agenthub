@@ -1,4 +1,6 @@
 //! SQLite hot index and immutable, verified cold archive.
+mod activity;
+pub use activity::Activity;
 mod archive;
 mod spans;
 use anyhow::{Result, ensure};
@@ -83,9 +85,12 @@ impl Store {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 2, "database was created by a newer version");
+        ensure!(version <= 3, "database was created by a newer version");
         if version < 2 {
             db.execute_batch(include_str!("v2.sql"))?;
+        }
+        if version < 3 {
+            db.execute_batch(include_str!("v3.sql"))?;
         }
         Ok(Self {
             db,
@@ -124,12 +129,19 @@ impl Store {
             .unwrap_or_default())
     }
     pub fn append(&self, rec: Record<'_>) -> Result<String> {
+        self.append_inner(rec, None)
+    }
+    fn append_inner(&self, rec: Record<'_>, activity: Option<Activity<'_>>) -> Result<String> {
         let id = self.put(rec.payload)?;
         let tx = self.db.unchecked_transaction()?;
-        let inserted=tx.execute("INSERT OR IGNORE INTO records(source,off,origin,session,tin,tout,blob,hits,ts) VALUES (?,?,?,?,?,?,?,?,?)",
-            params![rec.source,rec.offset,rec.origin,rec.session,rec.tokens_in,rec.tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now()])?;
+        let inserted=tx.execute("INSERT OR IGNORE INTO records(source,off,origin,session,tin,tout,blob,hits,ts)
+            SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM activities WHERE activity_key=?)",
+            params![rec.source,rec.offset,rec.origin,rec.session,rec.tokens_in,rec.tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now(),activity.as_ref().map(|a|a.key)])?;
         if inserted > 0 {
             let row_id = tx.last_insert_rowid();
+            if let Some(a) = &activity {
+                tx.execute("INSERT INTO activities(record_id,activity_key,parent_session,turn_id,state) VALUES(?,?,?,?,?)",params![row_id,a.key,a.parent_session,a.turn_id,a.state])?;
+            }
             if rec.source == "otlp/traces" {
                 spans::index(&tx, row_id, rec.payload)?;
             }
@@ -139,7 +151,12 @@ impl Store {
                 params![row_id, format!("{} {}", text, terms(text))],
             )?;
         }
-        tx.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(source) DO UPDATE SET off=max(off,excluded.off)",params![rec.source,rec.offset])?;
+        activity::advance(
+            &tx,
+            rec.source,
+            rec.offset,
+            activity.map(|a| (a.line, rec.session)),
+        )?;
         tx.commit()?;
         Ok(id)
     }

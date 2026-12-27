@@ -1,6 +1,7 @@
 //! Vendor readers operate on scrubbed data. Unknown events remain archivable.
 pub mod claude;
 pub mod codex;
+pub mod discovery;
 pub mod gemini;
 pub mod opencode;
 pub mod pruner;
