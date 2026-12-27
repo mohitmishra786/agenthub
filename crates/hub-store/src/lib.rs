@@ -10,6 +10,7 @@ use hub_schema::{atomic_write, now, private_dir};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     fs,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -21,6 +22,8 @@ pub struct Store {
     maintenance: fs::File,
     pub db: Connection,
     pub blobs: PathBuf,
+    batching: Cell<bool>,
+    unsynced: Cell<bool>,
 }
 pub fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -86,7 +89,7 @@ impl Store {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 4, "database was created by a newer version");
+        ensure!(version <= 5, "database was created by a newer version");
         if version < 2 {
             db.execute_batch(include_str!("v2.sql"))?;
         }
@@ -94,18 +97,65 @@ impl Store {
             db.execute_batch(include_str!("v3.sql"))?;
         }
         search::initialize(&db)?;
+        if version < 5 {
+            db.execute_batch(include_str!("v5.sql"))?;
+        }
         Ok(Self {
             db,
             blobs,
             maintenance,
+            batching: Cell::new(false),
+            unsynced: Cell::new(false),
         })
+    }
+    /// Commit many records at once. A full flush per record limits a backlog to
+    /// about 150 records per second on Apple SSDs. Each blob still reaches the
+    /// drive before the commit that references it, and an error rolls back all.
+    pub fn batch<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        self.unsynced.set(false);
+        self.batching.set(true);
+        let result = run();
+        self.batching.set(false);
+        let value = result?;
+        if self.unsynced.get() {
+            // A full sync of the directory also flushes the drive's write cache.
+            fs::File::open(&self.blobs)?.sync_all()?;
+        }
+        tx.commit()?;
+        Ok(value)
+    }
+    fn atomically<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if self.batching.get() {
+            return run(&self.db);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let value = run(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+    fn write_blob(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if !self.batching.get() {
+            return atomic_write(path, bytes);
+        }
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new_in(&self.blobs)?;
+        f.write_all(bytes)?;
+        rustix::fs::fsync(f.as_file())?;
+        f.persist(path)?;
+        self.unsynced.set(true);
+        Ok(())
     }
     pub fn put(&self, body: &Scrubbed) -> Result<String> {
         let bytes = body.as_bytes();
         let id = hash(bytes);
         let path = self.blobs.join(&id);
-        if !path.try_exists()? {
-            atomic_write(&path, &self.encode(bytes)?)?;
+        // Replace a blob damaged by an interrupted batch instead of failing forever.
+        if !self.get(&id).is_ok_and(|stored| stored == bytes) {
+            self.write_blob(&path, &self.encode(bytes)?)?;
         }
         ensure!(self.get(&id)? == bytes, "archive verification failed");
         Ok(id)
@@ -135,17 +185,23 @@ impl Store {
     }
     fn append_inner(&self, rec: Record<'_>, activity: Option<Activity<'_>>) -> Result<String> {
         let id = self.put(rec.payload)?;
-        let tx = self.db.unchecked_transaction()?;
+        self.atomically(|tx| {
+        let (mut tokens_in, mut tokens_out) = (rec.tokens_in, rec.tokens_out);
+        if let Some(key) = activity.as_ref().and_then(|a| a.usage_key)
+            && tx.execute("INSERT OR IGNORE INTO usage_seen VALUES(?)", [key])? == 0
+        {
+            (tokens_in, tokens_out) = (0, 0);
+        }
         let inserted=tx.execute("INSERT OR IGNORE INTO records(source,off,origin,session,tin,tout,blob,hits,ts)
             SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM activities WHERE activity_key=?)",
-            params![rec.source,rec.offset,rec.origin,rec.session,rec.tokens_in,rec.tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now(),activity.as_ref().map(|a|a.key)])?;
+            params![rec.source,rec.offset,rec.origin,rec.session,tokens_in,tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now(),activity.as_ref().map(|a|a.key)])?;
         if inserted > 0 {
             let row_id = tx.last_insert_rowid();
             if let Some(a) = &activity {
                 tx.execute("INSERT INTO activities(record_id,activity_key,parent_session,turn_id,state) VALUES(?,?,?,?,?)",params![row_id,a.key,a.parent_session,a.turn_id,a.state])?;
             }
             if rec.source == "otlp/traces" {
-                spans::index(&tx, row_id, rec.payload)?;
+                spans::index(tx, row_id, rec.payload)?;
             }
             let text = rec.payload.as_str();
             tx.execute(
@@ -154,12 +210,12 @@ impl Store {
             )?;
         }
         activity::advance(
-            &tx,
+            tx,
             rec.source,
             rec.offset,
-            activity.map(|a| (a.line, rec.session)),
-        )?;
-        tx.commit()?;
+            activity.as_ref().map(|a| (a.line, rec.session)),
+        )
+        })?;
         Ok(id)
     }
     pub fn cache(&self, key: &str, body: &Scrubbed, ttl: u64) -> Result<String> {
@@ -196,6 +252,42 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_is_atomic_and_repairs_blobs() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let db = Store::open(t.path())?;
+        let body = scrub("batched evidence");
+        let add = |offset| {
+            db.append(Record {
+                source: "log",
+                offset,
+                origin: "claude",
+                session: "s",
+                tokens_in: 1,
+                tokens_out: 1,
+                payload: &body,
+            })
+        };
+        let failed: Result<()> = db.batch(|| {
+            add(1)?;
+            anyhow::bail!("interrupted")
+        });
+        assert!(failed.is_err());
+        assert_eq!(db.checkpoint("log")?, 0);
+        assert_eq!(db.stats()?["by_source"], json!([]));
+        fs::write(db.blobs.join(hash(body.as_bytes())), b"torn")?;
+        let id = db.batch(|| {
+            add(1)?;
+            add(2)
+        })?;
+        assert_eq!(db.get(&id)?, body.as_bytes());
+        assert_eq!(db.stats()?["by_source"][0]["records"], 2);
+        assert_eq!(
+            db.blobs.join(&id).metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+        Ok(())
+    }
     #[test]
     fn archive_and_index() -> Result<()> {
         let t = tempfile::tempdir()?;

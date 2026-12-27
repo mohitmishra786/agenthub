@@ -11,7 +11,7 @@ fn number(v: Option<&Value>) -> i64 {
         .unwrap_or_default()
         .max(0)
 }
-pub(crate) fn index(tx: &rusqlite::Transaction<'_>, id: i64, payload: &Scrubbed) -> Result<()> {
+pub(crate) fn index(tx: &Connection, id: i64, payload: &Scrubbed) -> Result<()> {
     let Ok(envelope) = serde_json::from_str::<Value>(payload.as_str()) else {
         return Ok(());
     };

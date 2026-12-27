@@ -46,7 +46,7 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
 | `hub stats` | Show record and token counts, indexed spans and dropped batches. |
-| `hub hook SessionStart` | Read a cached summary. PostToolUse and SessionEnd accept JSON on stdin. |
+| `hub hook SessionStart` | Read a cached summary. PostToolUse and SessionEnd accept JSON on stdin. Kebab-case names such as `session-start` also work. |
 | `hub handoff "Fix the test" --session run1` | Persist a scrubbed handoff and print its ID. |
 | `hub attach --raw codex` | Start a wrapped native PTY. This opens a new terminal session. |
 | `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
@@ -160,6 +160,11 @@ over `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME` and `XDG_DATA_HOME`.
 Codex ingest reads rollouts, skipping prompt history. Exported activities
 include parent sessions or turn identifiers and marker states when available.
 The SQLite view `turn_states` summarizes each Codex session and turn.
+Compressed `.jsonl.zst` rollouts are read as well and never pruned.
+OpenCode ingest supports the `session_message` and the older `message` layout.
+The daemon gives each harness a one-second turn and reads recent logs first.
+Input tokens include cache reads and writes. Output tokens include reasoning.
+Usage that a vendor repeats for one response counts once.
 The immutable SQLite reader sees checkpointed rows only. Changing vendor
 schemas can cause records to be skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
 

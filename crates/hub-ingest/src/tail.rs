@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
-use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner};
-use hub_redact::{clean, scrub};
+use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner, usage_key};
+use hub_redact::{clean, identity, scrub};
 use hub_schema::{Config, HarnessKind};
 use hub_store::{Activity, Record, Store, hash};
 use rusqlite::{OptionalExtension, params};
@@ -9,37 +9,83 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
+/// Bounds one turn, so that a backlog can neither starve the other harnesses nor
+/// hold up a shutdown.
+#[derive(Default)]
+pub struct Budget<'a> {
+    deadline: Option<Instant>,
+    stop: Option<&'a AtomicBool>,
+}
+impl Budget<'_> {
+    fn spent(&self) -> bool {
+        self.deadline.is_some_and(|t| Instant::now() >= t)
+            || self.stop.is_some_and(|s| s.load(Ordering::Acquire))
+    }
+}
+/// Read every log to its end.
 pub fn scan(cfg: &Config, dry: bool) -> Result<()> {
+    pass(cfg, dry, None, None).map(|_| ())
+}
+/// Give each harness one time slice. Return whether all logs were read to the end.
+pub fn pass(
+    cfg: &Config,
+    dry: bool,
+    slice: Option<Duration>,
+    stop: Option<&AtomicBool>,
+) -> Result<bool> {
     let db = Store::open(&cfg.home)?;
+    let mut done = true;
+    let mut failed = Ok(());
     for kind in discovery::HARNESSES {
+        let budget = Budget {
+            deadline: slice.map(|s| Instant::now() + s),
+            stop,
+        };
+        let mut files = vec![];
         for root in discovery::roots(cfg, kind) {
-            if root.try_exists()? {
-                visit(&db, kind, &root, cfg, dry, 0)?;
+            if root.try_exists()?
+                && let Err(e) = collect(kind, &root, cfg, 0, &mut files)
+            {
+                failed = Err(e);
+            }
+        }
+        // Current sessions come before old ones.
+        files.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+        for (_, path, root) in files {
+            if budget.spent() {
+                done = false;
+                break;
+            }
+            match tail_within(&db, kind, &path, cfg.prune, dry, &budget) {
+                Ok(finished) => done &= finished,
+                Err(e) if root => failed = Err(e),
+                Err(_) => eprintln!("{}: skipped unreadable or invalid log", kind.name()),
             }
         }
     }
-    Ok(())
+    failed.map(|()| done)
 }
-fn visit(
-    store: &Store,
+fn collect(
     kind: HarnessKind,
     path: &Path,
     cfg: &Config,
-    dry: bool,
     depth: u8,
+    files: &mut Vec<(SystemTime, PathBuf, bool)>,
 ) -> Result<()> {
     let m = path.symlink_metadata()?;
     if m.is_dir() && depth < 10 {
         for entry in fs::read_dir(path)?.flatten() {
-            if visit(store, kind, &entry.path(), cfg, dry, depth + 1).is_err() {
+            if collect(kind, &entry.path(), cfg, depth + 1, files).is_err() {
                 eprintln!("{}: skipped unreadable or invalid log", kind.name());
             }
         }
     } else if m.is_file() && discovery::accepts(kind, path, cfg.logs.contains_key(kind.name())) {
-        tail(store, kind, path, cfg.prune, dry)?;
+        files.push((m.modified()?, path.into(), depth == 0));
     }
     Ok(())
 }
@@ -83,6 +129,18 @@ impl Log<'_> {
         if !u.session.is_empty() {
             self.session = u.session;
         }
+        // Redaction masks random-looking IDs, so read them from the original row.
+        // Only hashes of these IDs are stored.
+        let mut usage = None;
+        if u.input > 0 || u.output > 0 || self.kind == HarnessKind::OpenCode {
+            let raw: Value = serde_json::from_str(text)?;
+            if self.kind == HarnessKind::OpenCode
+                && let Some(id) = raw["session_id"].as_str()
+            {
+                self.session = identity(id);
+            }
+            usage = usage_key(self.kind, &raw, &self.session).map(|k| hash(k.as_bytes()));
+        }
         let mut turn = (None, None);
         let key = match self.kind {
             HarnessKind::Codex => {
@@ -116,6 +174,7 @@ impl Log<'_> {
                 parent_session: self.parent.as_deref(),
                 turn_id: turn.0,
                 state: turn.1,
+                usage_key: usage.as_deref(),
             },
         )
     }
@@ -167,7 +226,7 @@ impl Log<'_> {
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
 /// Drain even an oversized record with bounded memory. Never commit a partial tail.
-fn read_complete(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<Option<usize>> {
+fn read_complete(reader: &mut dyn BufRead, bytes: &mut Vec<u8>) -> Result<Option<usize>> {
     bytes.clear();
     let mut n = reader.take(MAX_LINE as u64 + 1).read_until(b'\n', bytes)?;
     if !bytes.ends_with(b"\n") {
@@ -191,15 +250,67 @@ fn read_complete(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<Optio
     Ok(Some(n))
 }
 
+/// Limits of one transaction, which blocks other writers while it is open.
+const BATCH_RECORDS: usize = 256;
+const BATCH_TIME: Duration = Duration::from_millis(100);
+
 pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> Result<()> {
+    tail_within(store, h, p, prune, dry, &Budget::default()).map(|_| ())
+}
+/// Return whether the log was read to its end.
+fn tail_within(
+    store: &Store,
+    h: HarnessKind,
+    p: &Path,
+    prune: bool,
+    dry: bool,
+    budget: &Budget,
+) -> Result<bool> {
     let mut file = fs::File::open(p)?;
     let meta = file.metadata()?;
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    // A rollout keeps its identity when Codex compresses it.
+    let packed = p.extension().is_some_and(|e| e == "zst");
+    let logical = if packed {
+        p.canonicalize()?.with_extension("")
+    } else {
+        p.canonicalize()?
+    };
+    let ext = logical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let complete = hash(
+        format!(
+            "complete:{}:{}:{}:{:?}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.modified()?
+        )
+        .as_bytes(),
+    );
+    if packed && store.checkpoint(&complete)? > 0 {
+        return Ok(true);
+    }
     // Retain v1/v2 source identity, including the first complete record prefix.
     let mut prefix = Vec::new();
-    if ext == "jsonl" {
+    if packed {
+        BufReader::new(zstd::Decoder::new(&file)?.take(4096)).read_until(b'\n', &mut prefix)?;
+        file.rewind()?;
+    } else if ext == "jsonl" {
         BufReader::new(file.by_ref().take(4096)).read_until(b'\n', &mut prefix)?;
     }
+    let snapshot = if ext == "db" {
+        let Some(snapshot) = opencode::Snapshot::open(p)? else {
+            return Ok(true);
+        };
+        if snapshot.layout != "message" {
+            prefix = snapshot.layout.into();
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
     let source = hash(
         format!(
             "{}:{}:{}:{:?}",
@@ -231,7 +342,7 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
             )
             .optional()?;
         let mut line = 0;
-        if ext == "jsonl" && offset > 0 {
+        if ext == "jsonl" && !packed && offset > 0 {
             file.rewind()?;
             let mut old = BufReader::new(file.by_ref().take(offset as u64));
             while old.skip_until(b'\n')? > 0 {
@@ -244,7 +355,7 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
         db: store,
         kind: h,
         source,
-        file: hash(p.canonicalize()?.as_os_str().as_encoded_bytes()),
+        file: hash(logical.as_os_str().as_encoded_bytes()),
         session: prior,
         parent: if h == HarnessKind::ClaudeCode {
             claude::parent_session(p)
@@ -253,8 +364,14 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
         },
         line,
     };
-    if ext == "db" {
-        return opencode::read(p, offset, |i, v| log.ingest(i, &v));
+    if let Some(snapshot) = snapshot {
+        while let Some(last) = store.batch(|| snapshot.read(offset, |i, v| log.ingest(i, &v)))? {
+            offset = last;
+            if budget.spent() {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
     if ext == "json" {
         ensure!(meta.len() < 32 * 1024 * 1024, "session too large");
@@ -267,28 +384,56 @@ pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> 
                 log.ingest(i as i64 + 1, &m.to_string())?;
             }
         }
-        return Ok(());
+        return Ok(true);
     }
-    ensure!(meta.len() >= offset as u64, "log truncated");
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut reader = BufReader::new(file);
+    let mut reader: Box<dyn BufRead> = if packed {
+        let mut data = BufReader::new(zstd::Decoder::new(file)?);
+        std::io::copy(&mut data.by_ref().take(offset as u64), &mut std::io::sink())?;
+        Box::new(data)
+    } else {
+        ensure!(meta.len() >= offset as u64, "log truncated");
+        file.seek(SeekFrom::Start(offset as u64))?;
+        Box::new(BufReader::new(file))
+    };
     let mut bytes = Vec::new();
-    while let Some(n) = read_complete(&mut reader, &mut bytes)? {
-        offset += n as i64;
-        if n > MAX_LINE {
-            log.line += 1;
-            log.invalid(offset, "oversized")?;
-        } else if let Ok(text) = std::str::from_utf8(&bytes) {
-            log.ingest(offset, text)?;
-        } else {
-            log.line += 1;
-            log.invalid(offset, "invalid_utf8")?;
+    let mut unread = packed || meta.len() > offset as u64;
+    while unread {
+        unread = store.batch(|| {
+            let start = Instant::now();
+            for _ in 0..BATCH_RECORDS {
+                let Some(n) = read_complete(&mut reader, &mut bytes)? else {
+                    return Ok(false);
+                };
+                offset += n as i64;
+                if n > MAX_LINE {
+                    log.line += 1;
+                    log.invalid(offset, "oversized")?;
+                } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                    log.ingest(offset, text)?;
+                } else {
+                    log.line += 1;
+                    log.invalid(offset, "invalid_utf8")?;
+                }
+                if start.elapsed() >= BATCH_TIME || budget.spent() {
+                    break;
+                }
+            }
+            Ok(true)
+        })?;
+        if unread && budget.spent() {
+            return Ok(false);
         }
     }
-    if prune {
+    if packed {
+        // Skip decompression until the file changes. Compressed logs are never pruned.
+        store.db.execute(
+            "INSERT OR REPLACE INTO checkpoints(source,off) VALUES(?,1)",
+            [&complete],
+        )?;
+    } else if prune {
         log.prune(p, &meta, dry)?;
     }
-    Ok(())
+    Ok(true)
 }
 #[cfg(test)]
 mod tests {

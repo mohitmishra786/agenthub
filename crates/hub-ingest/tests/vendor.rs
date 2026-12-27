@@ -321,3 +321,155 @@ fn unknown_opencode_schema_is_read_only() -> Result<()> {
     assert_eq!(f.count("SELECT count(*) FROM records")?, 1);
     Ok(())
 }
+
+const ROLLOUT: &str = concat!(
+    r#"{"type":"session_meta","payload":{"id":"child","session_id":"root"}}"#,
+    "\n",
+    r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#,
+    "\n",
+    r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10},"last_token_usage":{"input_tokens":10,"cached_input_tokens":8,"output_tokens":2}}}}"#,
+    "\n",
+    r#"{"type":"token_usage_record","payload":{"session_id":"root","thread_id":"child","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+    "\n",
+    r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10},"last_token_usage":{"input_tokens":10,"cached_input_tokens":8,"output_tokens":2}}}}"#,
+    "\n",
+    r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25},"last_token_usage":{"input_tokens":15,"cached_input_tokens":8,"output_tokens":3}}}}"#,
+    "\n"
+);
+#[test]
+fn codex_counts_each_response_once_for_the_subagent() -> Result<()> {
+    let f = Fixture::new()?;
+    f.append(ROLLOUT)?;
+    assert_eq!(f.count("SELECT count(*) FROM records")?, 6);
+    assert_eq!(f.count("SELECT sum(tin) FROM records")?, 25);
+    assert_eq!(f.count("SELECT sum(tout) FROM records")?, 5);
+    assert_eq!(
+        f.count("SELECT count(*) FROM records WHERE session='child'")?,
+        6
+    );
+    Ok(())
+}
+#[test]
+fn compressed_rollout_continues_the_plain_one() -> Result<()> {
+    let f = Fixture::new()?;
+    let split = ROLLOUT.len() / 2;
+    let split = split + ROLLOUT[split..].find('\n').unwrap() + 1;
+    f.append(&ROLLOUT[..split])?;
+    let packed = f.path.with_extension("jsonl.zst");
+    fs::write(&packed, zstd::encode_all(ROLLOUT.as_bytes(), 3)?)?;
+    fs::remove_file(&f.path)?;
+    for _ in 0..2 {
+        tail(&f.db, Codex, &packed, true, false)?;
+    }
+    assert_eq!(f.count("SELECT count(*) FROM records")?, 6);
+    assert_eq!(f.count("SELECT sum(tin) FROM records")?, 25);
+    assert!(packed.exists());
+    let day = Path::new("/h/.codex/sessions/2026/12/28");
+    assert!(discovery::accepts(
+        Codex,
+        &day.join("rollout-x.jsonl.zst"),
+        false
+    ));
+    assert!(!discovery::accepts(
+        Codex,
+        &day.join("rollout-x.zst"),
+        false
+    ));
+    assert!(!discovery::accepts(
+        ClaudeCode,
+        Path::new("/h/projects/p/x.jsonl.zst"),
+        true
+    ));
+    Ok(())
+}
+#[test]
+fn claude_usage_repeated_per_content_block_counts_once() -> Result<()> {
+    let f = Fixture::new()?;
+    let p = f.path.with_file_name("claude.jsonl");
+    // Both IDs look random, so redaction masks them to the same text.
+    let row = |id: &str, block: &str| {
+        format!(
+            "{{\"sessionId\":\"s\",\"message\":{{\"id\":\"{id}\",\"content\":\"{block}\",\"usage\":{{\"input_tokens\":1,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":10,\"output_tokens\":7}}}}}}\n"
+        )
+    };
+    let (a, b) = (
+        "msg_01Xk9QzT4vBn7RtYw2LpHd8s",
+        "msg_01Ae3RuY6iOo0PsDf5GhJk2L",
+    );
+    assert_eq!(hub_redact::clean(a), hub_redact::clean(b));
+    fs::write(&p, [row(a, "one"), row(a, "two"), row(b, "three")].concat())?;
+    tail(&f.db, ClaudeCode, &p, false, false)?;
+    assert_eq!(f.count("SELECT count(*) FROM records")?, 3);
+    assert_eq!(f.count("SELECT sum(tin) FROM records")?, 222);
+    assert_eq!(f.count("SELECT sum(tout) FROM records")?, 14);
+    Ok(())
+}
+#[test]
+fn opencode_session_message_layout() -> Result<()> {
+    let f = Fixture::new()?;
+    let p = f.path.with_extension("db");
+    let fresh = hub_schema::now() * 1000;
+    rusqlite::Connection::open(&p)?.execute_batch(&format!(
+        r#"CREATE TABLE session_message(id text PRIMARY KEY,session_id text NOT NULL,type text NOT NULL,seq integer,time_created integer,time_updated integer NOT NULL,data text NOT NULL);
+        CREATE TABLE session_part(message_id text,session_id text,ordinal integer,type text,data text);
+        INSERT INTO session_message VALUES
+        ('m1','ses_4kQz8XvB2mNc7RtYw1LpHd9s','user',1,0,0,'{{"text":"question"}}'),
+        ('m2','ses_4kQz8XvB2mNc7RtYw1LpHd9s','assistant',2,0,{fresh},'{{"time":{{"completed":5}},"content":[],"tokens":{{"input":2,"output":3,"reasoning":4,"cache":{{"read":10,"write":1}}}}}}'),
+        ('m3','ses_9aWe3RtY6uIo0PsDf5GhJk2L','assistant',1,0,{fresh},'{{"time":{{"created":5}}}}'),
+        ('m4','ses_9aWe3RtY6uIo0PsDf5GhJk2L','user',2,0,0,'{{"text":"later"}}');
+        INSERT INTO session_part VALUES('m2','s',1,'text','{{"text":"second"}}'),('m2','s',0,'text','{{"text":"first password=hidden"}}');"#
+    ))?;
+    let before = fs::read(&p)?;
+    tail(&f.db, OpenCode, &p, false, false)?;
+    assert_eq!(before, fs::read(&p)?);
+    // The unfinished response and everything after it wait for the next scan.
+    assert_eq!(f.count("SELECT count(*) FROM records")?, 2);
+    let blob: String = f.db.db.query_row(
+        "SELECT blob FROM records WHERE tin=13 AND tout=7",
+        [],
+        |r| r.get(0),
+    )?;
+    let body = String::from_utf8(f.db.get(&blob)?)?;
+    assert!(body.find("first").unwrap() < body.find("second").unwrap());
+    assert!(!body.contains("hidden"));
+    rusqlite::Connection::open(&p)?.execute(
+        r#"UPDATE session_message SET data='{"time":{"completed":6},"tokens":{"input":5}}' WHERE id='m3'"#,
+        [],
+    )?;
+    tail(&f.db, OpenCode, &p, false, false)?;
+    assert_eq!(f.count("SELECT count(*) FROM records")?, 4);
+    assert_eq!(f.count("SELECT sum(tin) FROM records")?, 18);
+    assert_eq!(f.count("SELECT count(DISTINCT session) FROM records")?, 2);
+    Ok(())
+}
+#[test]
+fn backlog_of_one_harness_does_not_starve_another() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = Config::open(dir.path().join("state"))?;
+    let backlog = dir.path().join("backlog.jsonl");
+    fs::write(&backlog, "{\"sessionId\":\"s\"}\n".repeat(400))?;
+    let rollout = dir.path().join("rollout-a.jsonl");
+    fs::write(&rollout, ROLLOUT)?;
+    cfg.logs.insert("claude".into(), vec![backlog]);
+    cfg.logs.insert("codex".into(), vec![rollout]);
+    let count = |origin: &str| -> Result<i64> {
+        Ok(Store::open(&cfg.home)?.db.query_row(
+            "SELECT count(*) FROM records WHERE origin=?",
+            [origin],
+            |r| r.get(0),
+        )?)
+    };
+    let slice = Some(Duration::from_millis(40));
+    assert!(!hub_ingest::tail::pass(&cfg, false, slice, None)?);
+    assert!(count("claude")? < 400);
+    let mut turns = 0;
+    while !hub_ingest::tail::pass(&cfg, false, slice, None)? {
+        turns += 1;
+        assert!(turns < 5000);
+    }
+    assert_eq!((count("claude")?, count("codex")?), (400, 6));
+    // A shutdown request ends the pass before any further work.
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert!(!hub_ingest::tail::pass(&cfg, false, None, Some(&stop))?);
+    Ok(())
+}

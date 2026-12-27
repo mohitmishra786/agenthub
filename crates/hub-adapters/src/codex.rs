@@ -1,6 +1,12 @@
 use serde_json::Value;
+static NONE: Value = Value::Null;
 pub fn extract(v: &Value) -> (String, &Value) {
     let p = &v["payload"];
+    if v["type"] == "token_usage_record" {
+        // Its session_id names the root thread of a subagent. The token_count
+        // event of the same response already carries the usage.
+        return (p["thread_id"].as_str().unwrap_or_default().into(), &NONE);
+    }
     let id = if v["type"] == "session_meta" {
         p["id"].as_str().unwrap_or_default().into()
     } else {

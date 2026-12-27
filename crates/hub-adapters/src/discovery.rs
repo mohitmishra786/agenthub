@@ -39,6 +39,11 @@ pub fn accepts(kind: HarnessKind, path: &Path, custom: bool) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    // Codex compresses inactive rollouts in place.
+    let name = match kind {
+        HarnessKind::Codex => name.strip_suffix(".zst").unwrap_or(name),
+        _ => name,
+    };
     let dirs: Vec<_> = path
         .ancestors()
         .skip(1)

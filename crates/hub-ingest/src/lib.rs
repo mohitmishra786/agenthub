@@ -20,13 +20,15 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 pub mod tail;
 pub const OTLP_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4318);
+/// Time for each harness before the next one gets its turn.
+const SLICE: Duration = Duration::from_secs(1);
 struct Batch {
     signal: String,
     body: Bytes,
@@ -193,22 +195,37 @@ pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(300)).await;
         }
     });
+    // Exiting waits for blocking tasks, so a scan has to notice the shutdown.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     tokio::spawn(async move {
         let cfg = Arc::new(cfg);
-        loop {
-            let c = cfg.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || tail::scan(&c, dry)).await,
-                Ok(Ok(()))
-            ) {
-                eprintln!("log scan failed");
+        while !stopped.load(Ordering::Acquire) {
+            let (c, s) = (cfg.clone(), stopped.clone());
+            let caught_up = match tokio::task::spawn_blocking(move || {
+                tail::pass(&c, dry, Some(SLICE), Some(&s))
+            })
+            .await
+            {
+                Ok(Ok(done)) => done,
+                _ => {
+                    eprintln!("log scan failed");
+                    true
+                }
+            };
+            if caught_up {
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            stop.store(true, Ordering::Release);
         })
         .await?;
     Ok(())

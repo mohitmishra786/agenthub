@@ -85,6 +85,10 @@ fn mcp_stdio() -> Result<()> {
     )?;
     let init: Value = serde_json::from_str(&output.next().unwrap()?)?;
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(
+        init["result"]["serverInfo"],
+        json!({"name":"hub","version":env!("CARGO_PKG_VERSION")})
+    );
     writeln!(
         input,
         "{}",
@@ -517,5 +521,62 @@ fn raw_attach_uses_a_leased_pty() -> Result<()> {
     ensure!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout)?.trim(), "terminal");
     assert_eq!(count(t.path())?, 0);
+    Ok(())
+}
+
+fn records(home: &Path) -> Result<i64> {
+    Ok(
+        hub_store::rusqlite::Connection::open(home.join("state/state.db"))?.query_row(
+            "SELECT count(*) FROM records",
+            [],
+            |r| r.get(0),
+        )?,
+    )
+}
+#[test]
+fn daemon_stops_on_signals_during_a_backlog() -> Result<()> {
+    use std::time::{Duration, Instant};
+    for signal in ["-TERM", "-INT"] {
+        let dir = tempfile::tempdir()?;
+        let logs = dir.path().join(".claude/projects/project");
+        fs::create_dir_all(&logs)?;
+        fs::write(
+            logs.join("s.jsonl"),
+            "{\"sessionId\":\"s\"}\n".repeat(200_000),
+        )?;
+        let mut child = hub(dir.path())
+            .arg("daemon")
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let start = Instant::now();
+        while records(dir.path()).unwrap_or(0) == 0 {
+            if let Some(status) = child.try_wait()? {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut text)?;
+                // The fixed OTLP port belongs to a daemon outside this test.
+                if text.contains("in use") {
+                    eprintln!("skipped: port 4318 is taken");
+                    return Ok(());
+                }
+                anyhow::bail!("daemon exited with {status}: {text}");
+            }
+            ensure!(start.elapsed() < Duration::from_secs(30), "no progress");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()?;
+        let start = Instant::now();
+        while child.try_wait()?.is_none() {
+            if start.elapsed() > Duration::from_secs(5) {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("daemon ignored {signal}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(child.wait()?.success());
+        assert!(records(dir.path())? < 200_000);
+    }
     Ok(())
 }

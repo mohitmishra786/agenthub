@@ -7,6 +7,8 @@ pub struct Activity<'a> {
     pub parent_session: Option<&'a str>,
     pub turn_id: Option<&'a str>,
     pub state: Option<&'a str>,
+    /// Rows sharing this key describe one response. Count its tokens once.
+    pub usage_key: Option<&'a str>,
 }
 
 impl Store {
@@ -19,14 +21,13 @@ impl Store {
         file: &str,
         class: &str,
     ) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO corruptions(source,file,line,class) VALUES(?,?,?,?)",
-            params![source, file, line, class],
-        )?;
-        advance(&tx, source, offset, Some((line, session)))?;
-        tx.commit()?;
-        Ok(())
+        self.atomically(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO corruptions(source,file,line,class) VALUES(?,?,?,?)",
+                params![source, file, line, class],
+            )?;
+            advance(tx, source, offset, Some((line, session)))
+        })
     }
     pub fn append_activity(&self, rec: Record<'_>, activity: Activity<'_>) -> Result<()> {
         // Copied transcripts can have different envelopes for the same message.
@@ -36,15 +37,14 @@ impl Store {
             [activity.key],
             |r| r.get::<_, bool>(0),
         )? {
-            let tx = self.db.unchecked_transaction()?;
-            advance(
-                &tx,
-                rec.source,
-                rec.offset,
-                Some((activity.line, rec.session)),
-            )?;
-            tx.commit()?;
-            return Ok(());
+            return self.atomically(|tx| {
+                advance(
+                    tx,
+                    rec.source,
+                    rec.offset,
+                    Some((activity.line, rec.session)),
+                )
+            });
         }
         self.append_inner(rec, Some(activity))?;
         Ok(())
@@ -52,7 +52,7 @@ impl Store {
 }
 
 pub(super) fn advance(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     source: &str,
     off: i64,
     position: Option<(i64, &str)>,
@@ -94,7 +94,7 @@ mod tests {
             store
                 .db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            4
+            5
         );
         Ok(())
     }
@@ -127,7 +127,8 @@ mod tests {
                     line: 1,
                     parent_session: None,
                     turn_id: Some("A"),
-                    state: Some("invalid")
+                    state: Some("invalid"),
+                    usage_key: None,
                 }
             )
             .is_err()
