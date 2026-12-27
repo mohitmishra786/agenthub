@@ -8,19 +8,55 @@ on:
 permissions:
   contents: read
 
+env:
+  ASSET: hub-aarch64-apple-darwin
+
 jobs:
   build:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: command -v cmake || brew install cmake
-      - run: cargo build --release --target aarch64-apple-darwin -p hub-cli --features wreq-impersonate
-      - uses: actions/upload-artifact@v4
+      - run: cargo build --release --locked --target aarch64-apple-darwin -p hub-cli --features wreq-impersonate
+      - name: Check the version and write the checksum
+        run: |
+          mkdir dist
+          cp target/aarch64-apple-darwin/release/hub "dist/$ASSET"
+          version="$("dist/$ASSET" --version)"
+          echo "$version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$version" = "hub ${GITHUB_REF_NAME#v}"
+          fi
+          cd dist
+          shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
+      - uses: actions/upload-artifact@v7
         with:
-          name: hub-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release/hub
+          name: ${{ env.ASSET }}
+          path: dist/
           if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ASSET }}
+          path: dist
+      - run: cd dist && sha256sum --check "$ASSET.sha256"
+      - name: Attach the binary to the release
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          gh release upload "$TAG" "dist/$ASSET" "dist/$ASSET.sha256" --clobber
