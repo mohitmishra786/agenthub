@@ -11,7 +11,8 @@ cargo run --release -p hub-cli --features wreq-impersonate -- bench --urls urls.
 The first command launches loopback HTTP and WebSocket doubles. It exercises
 the transport, process lifecycle, reporting, SSIM comparison and soak workload.
 Mock browser responses are synthetic. Only a live run measures browser quality.
-The live command requires installed Moli and Chrome Headless Shell binaries.
+The live command requires an installed Moli binary. Without Chrome Headless
+Shell, the report marks the Chrome start and the SSIM comparison as `skipped`.
 See [browser setup](../docs/WEB.md).
 
 Supply 20 URLs, one per line, grouped in fives as static docs, SSR apps,

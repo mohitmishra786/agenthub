@@ -15,22 +15,25 @@ use std::{
 use tokio::{io::AsyncReadExt, sync::Mutex, time::timeout};
 
 type Identity = (u64, u64, i64, i64);
-static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, Identity>>> =
+static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, (Identity, bool)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn supports_host(help: &str) -> bool {
+fn supports(help: &str, option: &str) -> bool {
     help.lines().any(|line| {
         let line = line.trim_start();
-        line.starts_with('-') && line.split([' ', '\t', ',', '=']).any(|arg| arg == "--host")
+        line.starts_with('-') && line.split([' ', '\t', ',', '=']).any(|arg| arg == option)
     })
 }
-pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<()> {
+/// Return whether this build can also refuse `file:` URLs and host paths itself.
+pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<bool> {
     let path = binary.canonicalize()?;
     let m = path.metadata()?;
     let identity = (m.dev(), m.ino(), m.mtime(), m.mtime_nsec());
     let mut cache = VERIFIED.lock().await;
-    if cache.get(&path) == Some(&identity) {
-        return Ok(());
+    if let Some((known, blocks_files)) = cache.get(&path)
+        && *known == identity
+    {
+        return Ok(*blocks_files);
     }
     let mut cmd = Command::new(&path);
     cmd.args(["serve", "--help"]);
@@ -52,14 +55,15 @@ pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<()> {
             .read_to_string(&mut help)
             .await?;
         ensure!(
-            help.len() <= 65536 && lease.wait().await?.success() && supports_host(&help),
+            help.len() <= 65536 && lease.wait().await?.success() && supports(&help, "--host"),
             "cannot verify moli serve --host support"
         );
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    cache.insert(path, identity);
-    Ok(())
+    let blocks_files = supports(&help, "--block-host-file-access");
+    cache.insert(path, (identity, blocks_files));
+    Ok(blocks_files)
 }
 pub fn endpoint(raw: &str, port: u16) -> Result<()> {
     let url = Url::parse(raw)?;
@@ -82,15 +86,16 @@ mod tests {
     use super::*;
     #[test]
     fn exact_option_only() {
-        assert!(supports_host("  -H, --host <HOST>"));
-        assert!(supports_host("--host=127.0.0.1"));
+        assert!(supports("  -H, --host <HOST>", "--host"));
+        assert!(supports("--host=127.0.0.1", "--host"));
+        assert!(!supports("  --host <HOST>", "--block-host-file-access"));
         for text in [
             "--hostname NAME",
             "use --host",
             " --host-header X",
             "--port PORT",
         ] {
-            assert!(!supports_host(text));
+            assert!(!supports(text, "--host"));
         }
     }
     #[test]

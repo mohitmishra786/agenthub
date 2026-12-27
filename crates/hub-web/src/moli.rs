@@ -291,9 +291,12 @@ impl Worker {
             )
         } else {
             let binary = chrome::discover(&cfg, "moli")?.canonicalize()?;
-            binding::probe(&cfg, &binary, profile.path()).await?;
+            let blocks_files = binding::probe(&cfg, &binary, profile.path()).await?;
             let mut cmd = Command::new(binary);
             cmd.args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()]);
+            if blocks_files {
+                cmd.arg("--block-host-file-access");
+            }
             if mode == Mode::Layout {
                 cmd.arg("--layout");
             }

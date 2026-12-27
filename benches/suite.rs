@@ -47,9 +47,20 @@ fn pressure() -> Value {
 async fn launch(cfg: &Config, mode: Mode) -> Result<Worker> {
     timeout(H2_TIMEOUT, Worker::launch(Arc::new(cfg.clone()), mode)).await?
 }
+/// Chrome is optional. Report its absence instead of discarding the Moli results.
+fn without_chrome(cfg: &Config) -> Option<Value> {
+    let missing = hub_web::chrome::discover(cfg, "chrome-headless-shell").is_err();
+    missing.then(|| json!({"mode":"Chrome","skipped":"chrome-headless-shell is not installed"}))
+}
 async fn cold(cfg: &Config, url: &str) -> Result<Value> {
     let mut rows = vec![];
     for mode in [Mode::Dom, Mode::Chrome] {
+        if mode == Mode::Chrome
+            && let Some(skipped) = without_chrome(cfg)
+        {
+            rows.push(skipped);
+            continue;
+        }
         let mut times = vec![];
         let mut runs = vec![];
         for _ in 0..3 {
@@ -158,6 +169,9 @@ fn ssim(a: &str, b: &str) -> Result<f64> {
     Ok(sum / blocks as f64)
 }
 async fn fidelity(cfg: &Config, base: &str) -> Result<Value> {
+    if let Some(skipped) = without_chrome(cfg) {
+        return Ok(skipped);
+    }
     let mut a = launch(cfg, Mode::Layout).await?;
     let mut b = launch(cfg, Mode::Chrome).await?;
     let mut scores = vec![];
