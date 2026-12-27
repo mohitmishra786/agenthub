@@ -53,7 +53,11 @@ pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String
         .strip_prefix(root)
         .unwrap_or(Path::new(file))
         .to_string_lossy();
-    if !file.is_empty() {
+    // Edges are tied to a revision. Outside a repository, or before its first
+    // commit, the session card is still useful.
+    if !file.is_empty()
+        && let Ok(vcs_rev) = hub_trace::revision(root)
+    {
         let start = u32::try_from(v["line_start"].as_u64().unwrap_or(1))?;
         hub_trace::record(
             &s,
@@ -62,7 +66,7 @@ pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String
                 file_path: path.to_string(),
                 line_start: start,
                 line_end: u32::try_from(v["line_end"].as_u64().unwrap_or(start as u64))?,
-                vcs_rev: hub_trace::revision(root)?,
+                vcs_rev,
                 session_id: id.clone(),
             },
         )?;
@@ -115,6 +119,20 @@ mod tests {
         for name in ["", "-", "PreToolUse", "session start"] {
             assert_eq!(canonical(name), None);
         }
+    }
+    #[test]
+    fn edits_outside_a_repository_still_leave_a_card() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("state");
+        let v = serde_json::json!({"session_id":"abc","tool_name":"Edit",
+            "tool_input":{"file_path":dir.path().join("notes.md")}});
+        handle(&home, "PostToolUse", &v, dir.path())?;
+        assert!(session_start(&home)?.contains("Edit notes.md"));
+        let edges = Store::open(&home)?
+            .db
+            .query_row("SELECT count(*) FROM edges", [], |r| r.get::<_, i64>(0))?;
+        assert_eq!(edges, 0);
+        Ok(())
     }
     #[test]
     fn cached_scrubbed_card() -> Result<()> {
