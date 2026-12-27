@@ -416,6 +416,55 @@ fn gemini_tool_and_end_return_only_json() -> Result<()> {
     Ok(())
 }
 #[test]
+fn hook_event_spellings_are_equivalent() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let input = r#"{"session_id":"s","tool_name":"write_file"}"#;
+    for event in ["post-tool-use", "PostToolUse", "after-tool", "session-end"] {
+        assert_eq!(gemini(&home, event, input, true)?, json!({}));
+    }
+    let v = gemini(&home, "session-start", "", true)?;
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let plain = |event: &str| hub(&home).args(["hook", event]).output();
+    let text = plain("session-start")?;
+    assert!(text.status.success() && !text.stdout.is_empty());
+    assert_eq!(text.stdout, plain("SessionStart")?.stdout);
+    Ok(())
+}
+#[test]
+fn hooks_without_an_event_return_immediately() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir()?;
+    let pty = nix::pty::openpty(None, None)?;
+    for event in ["session-start", "PostToolUse", "session-end"] {
+        for terminal in [true, false] {
+            // The other end of the terminal stays open and never sends anything.
+            let stdin = if terminal {
+                Stdio::from(pty.slave.try_clone()?)
+            } else {
+                Stdio::null()
+            };
+            let mut child = hub(&home)
+                .args(["hook", event, "--format", "gemini-json"])
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let start = Instant::now();
+            while child.try_wait()?.is_none() {
+                if start.elapsed() > Duration::from_secs(10) {
+                    child.kill()?;
+                    panic!("{event} waits for input, terminal: {terminal}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let out = child.wait_with_output()?;
+            assert!(out.status.success());
+            assert_eq!(serde_json::from_slice::<Value>(&out.stdout)?, json!({}));
+        }
+    }
+    assert!(!home.path().join("state").exists());
+    Ok(())
+}
+#[test]
 fn gemini_invalid_input_still_emits_json() -> Result<()> {
     let home = tempfile::tempdir()?;
     assert_eq!(gemini(&home, "AfterTool", "{bad", false)?, json!({}));

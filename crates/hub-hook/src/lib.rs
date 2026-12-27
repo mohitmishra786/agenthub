@@ -1,11 +1,25 @@
 //! Cache a bounded SessionStart table of contents outside the CLI startup path.
 use anyhow::{Context, Result};
-use hub_redact::clean;
+use hub_redact::{clean, identity};
 use hub_schema::{AgentTraceEdge, atomic_write, now};
 use hub_store::{Store, rusqlite::params};
 use serde_json::Value;
 use std::path::Path;
 pub const TOC_TOKENS: usize = 300;
+/// Accept vendor spellings such as `SessionStart`, `session-start` and `AfterTool`.
+pub fn canonical(event: &str) -> Option<&'static str> {
+    let name: String = event
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match name.as_str() {
+        "sessionstart" => Some("SessionStart"),
+        "posttooluse" | "aftertool" => Some("PostToolUse"),
+        "sessionend" => Some("SessionEnd"),
+        _ => None,
+    }
+}
 /// Read only a bounded, precomputed TOC, even during a cold start.
 pub fn session_start(home: &Path) -> Result<String> {
     use std::io::Read;
@@ -24,16 +38,13 @@ pub fn session_start(home: &Path) -> Result<String> {
 }
 pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String> {
     let toc = home.join("toc.txt");
+    let event = canonical(event).context("unknown lifecycle event")?;
     if event == "SessionStart" {
         return session_start(home);
     }
-    anyhow::ensure!(
-        matches!(event, "PostToolUse" | "SessionEnd"),
-        "unknown lifecycle event"
-    );
     let s = Store::open(home)?;
     hub_trace::init(&s)?;
-    let id = clean(v["session_id"].as_str().context("session_id required")?);
+    let id = identity(v["session_id"].as_str().context("session_id required")?);
     let file = v["file_path"]
         .as_str()
         .or_else(|| v.pointer("/tool_input/file_path")?.as_str())
@@ -69,11 +80,7 @@ pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String
 }
 /// Gemini expects exactly one JSON object per hook response.
 pub fn gemini(home: &Path, event: &str, input: &Value, root: &Path) -> Result<Value> {
-    let event = match event {
-        "AfterTool" => "PostToolUse",
-        "SessionStart" | "SessionEnd" => event,
-        _ => anyhow::bail!("unknown Gemini hook event"),
-    };
+    let event = canonical(event).context("unknown Gemini hook event")?;
     let text = handle(home, event, input, root)?;
     if event == "SessionStart" && !text.is_empty() {
         Ok(
@@ -87,6 +94,28 @@ pub fn gemini(home: &Path, event: &str, input: &Value, root: &Path) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_spellings() {
+        for (expected, names) in [
+            (
+                "SessionStart",
+                ["SessionStart", "session-start", "session_start"],
+            ),
+            (
+                "PostToolUse",
+                ["PostToolUse", "post-tool-use", "after-tool"],
+            ),
+            ("PostToolUse", ["AfterTool", "after_tool", "postToolUse"]),
+            ("SessionEnd", ["SessionEnd", "session-end", "sessionEnd"]),
+        ] {
+            for name in names {
+                assert_eq!(canonical(name), Some(expected));
+            }
+        }
+        for name in ["", "-", "PreToolUse", "session start"] {
+            assert_eq!(canonical(name), None);
+        }
+    }
     #[test]
     fn cached_scrubbed_card() -> Result<()> {
         let dir = tempfile::tempdir()?;

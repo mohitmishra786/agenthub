@@ -122,13 +122,33 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()?)
 }
+/// Hooks receive their event on a pipe. Nothing arrives on a terminal, where a
+/// read would wait forever, or from an empty stream.
+fn payload() -> anyhow::Result<Option<serde_json::Value>> {
+    use std::io::{IsTerminal, Read};
+    let mut stdin = std::io::stdin().lock();
+    if stdin.is_terminal() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    stdin.read_to_end(&mut bytes)?;
+    if bytes.trim_ascii().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
 fn hook(event: &str, format: Format) -> anyhow::Result<()> {
     let run = || -> anyhow::Result<String> {
+        use anyhow::Context;
+        let event = hub_hook::canonical(event).context("unknown lifecycle event")?;
         let (home, input) = if event == "SessionStart" {
             (Config::location()?, serde_json::Value::Null)
         } else {
-            let input = serde_json::from_reader(std::io::stdin().lock())?;
-            (Config::load()?.home, input)
+            match payload()? {
+                Some(input) => (Config::load()?.home, input),
+                None if format == Format::GeminiJson => return Ok("{}".into()),
+                None => return Ok(String::new()),
+            }
         };
         let root = std::env::current_dir()?;
         match format {
@@ -146,24 +166,24 @@ fn hook(event: &str, format: Format) -> anyhow::Result<()> {
     }
     Ok(())
 }
+/// Recognize the only read-only command with a sub-5 ms budget, in any spelling.
+fn startup_hook() -> Option<Format> {
+    let args: Vec<_> = std::env::args().skip(1).take(5).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (event, format) = match args.as_slice() {
+        ["hook", event] => (event, Format::Plain),
+        ["hook", event, "--format", "gemini-json"] => (event, Format::GeminiJson),
+        _ => return None,
+    };
+    (hub_hook::canonical(event) == Some("SessionStart")).then_some(format)
+}
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).is_some_and(|s| s == "__launch") {
         return hub_capsule::launch::enter();
     }
-    // The startup hook is the only read-only command with a sub-5 ms budget.
-    // Skip clap, configuration, SQLite, and the async runtime on this exact path.
-    if std::env::args_os().skip(1).eq(["hook", "SessionStart"]) {
-        print!(
-            "{}",
-            hub_hook::session_start(&hub_schema::Config::location()?)?
-        );
-        return Ok(());
-    }
-    if std::env::args_os()
-        .skip(1)
-        .eq(["hook", "SessionStart", "--format", "gemini-json"])
-    {
-        return hook("SessionStart", Format::GeminiJson);
+    // Skip clap, configuration, SQLite, and the async runtime on this path.
+    if let Some(format) = startup_hook() {
+        return hook("SessionStart", format);
     }
     let cli = Cli::parse();
     let cmd = cli.command;

@@ -181,10 +181,30 @@ pub fn scrub(raw: &str) -> Scrubbed {
 pub fn clean(raw: &str) -> String {
     scrub(raw).as_str().to_owned()
 }
+/// Keep sessions distinct when a random-looking vendor ID would be masked.
+pub fn identity(raw: &str) -> String {
+    let safe = clean(raw);
+    if safe == raw {
+        return safe;
+    }
+    format!("id-{}", &blake3::hash(raw.as_bytes()).to_hex()[..16])
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn masked_identities_stay_distinct() {
+        let uuid = "019b2f4e-7c1d-7e53-a1b2-0c4d5e6f7a8b";
+        assert_eq!(identity(uuid), uuid);
+        let raw = [
+            "ses_4kQz8XvB2mNc7RtYw1LpHd9s",
+            "ses_9aWe3RtY6uIo0PsDf5GhJk2L",
+        ];
+        assert!(raw.iter().all(|id| clean(id) == MASK));
+        assert_ne!(identity(raw[0]), identity(raw[1]));
+        assert!(raw.iter().all(|id| !identity(id).contains(&id[4..])));
+    }
     #[test]
     fn structured_and_text() {
         for raw in [
