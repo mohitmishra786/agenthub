@@ -109,3 +109,13 @@ fn loopback_benchmarks() -> Result<()> {
     assert_eq!(v["soak"]["reaped"], true);
     Ok(())
 }
+
+#[test]
+fn cold_session_start_does_not_initialize_storage() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let result = hub(temp.path()).args(["hook", "SessionStart"]).output()?;
+    assert!(result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(!temp.path().join("state").exists());
+    Ok(())
+}

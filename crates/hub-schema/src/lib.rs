@@ -163,14 +163,19 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// Determine the state directory without touching the filesystem.
+    pub fn location() -> Result<PathBuf> {
+        if let Some(path) = std::env::var_os("AGENTHUB_HOME") {
+            ensure!(!path.is_empty(), "empty AGENTHUB_HOME");
+            return Ok(path.into());
+        }
+        Ok(
+            PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
+                .join(".local/share/agenthub"),
+        )
+    }
     pub fn load() -> Result<Self> {
-        let home = std::env::var_os("AGENTHUB_HOME")
-            .map(PathBuf::from)
-            .unwrap_or(
-                PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
-                    .join(".local/share/agenthub"),
-            );
-        Self::open(home)
+        Self::open(Self::location()?)
     }
     pub fn open(home: PathBuf) -> Result<Self> {
         private_dir(&home)?;

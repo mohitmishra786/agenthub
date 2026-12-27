@@ -6,14 +6,26 @@ use hub_store::{Store, rusqlite::params};
 use serde_json::Value;
 use std::path::Path;
 pub const TOC_TOKENS: usize = 300;
+/// Read only a bounded, precomputed TOC, even during a cold start.
+pub fn session_start(home: &Path) -> Result<String> {
+    use std::io::Read;
+    let path = home.join("toc.txt");
+    let metadata = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    anyhow::ensure!(metadata.is_file(), "invalid TOC file");
+    let mut bytes = Vec::with_capacity(TOC_TOKENS * 4);
+    std::fs::File::open(path)?
+        .take((TOC_TOKENS * 4) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String> {
     let toc = home.join("toc.txt");
     if event == "SessionStart" {
-        return match std::fs::read_to_string(toc) {
-            Ok(s) => Ok(s.chars().take(TOC_TOKENS * 4).collect()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e.into()),
-        };
+        return session_start(home);
     }
     anyhow::ensure!(
         matches!(event, "PostToolUse" | "SessionEnd"),

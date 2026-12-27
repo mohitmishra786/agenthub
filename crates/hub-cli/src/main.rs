@@ -79,6 +79,15 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .build()?)
 }
 fn main() -> anyhow::Result<()> {
+    // The startup hook is the only read-only command with a sub-5 ms budget.
+    // Skip clap, configuration, SQLite, and the async runtime on this exact path.
+    if std::env::args_os().skip(1).eq(["hook", "SessionStart"]) {
+        print!(
+            "{}",
+            hub_hook::session_start(&hub_schema::Config::location()?)?
+        );
+        return Ok(());
+    }
     let cmd = Cli::parse().command;
     let mut cfg = hub_schema::Config::load()?;
     tracing::debug!(
