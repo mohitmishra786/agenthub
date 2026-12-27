@@ -16,11 +16,15 @@ pub fn configure(cfg: &mut Config, dir: &Path) -> Result<()> {
             r#"#!/bin/sh
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --help) echo "  --host HOST"; exit 0 ;;
+        --host) shift; test "$1" = 127.0.0.1 || exit 1; bound=1 ;;
+        --remote-debugging-address=127.0.0.1) bound=1 ;;
         --remote-debugging-port=*) port="${{1#*=}}" ;;
         --port) shift; port="$1" ;;
     esac
     shift
 done
+test "$bound" = 1 && test "$port" != 9222 || exit 1
 exec '{}' bench --mock-cdp "$port"
 "#,
             binary.display().to_string().replace('\'', "'\\''")
@@ -31,6 +35,7 @@ exec '{}' bench --mock-cdp "$port"
         cfg.browsers.insert(name.into(), path.clone());
     }
     cfg.home = dir.join("state");
+    cfg.mock_browser = true;
     cfg.moli_idle = 1;
     cfg.chrome_idle = 1;
     Ok(())

@@ -98,6 +98,8 @@ pub struct Job {
     pub budget: MemoryBudget,
     pub label: String,
     pub watch: Option<Watch>,
+    pub(crate) resources: crate::isolation::Resources,
+    pub workdir: std::path::PathBuf,
 }
 impl Job {
     pub fn new(command: Command, label: &str, budget: MemoryBudget) -> Result<Self> {
@@ -108,6 +110,8 @@ impl Job {
             budget,
             label: label.into(),
             watch: None,
+            resources: Default::default(),
+            workdir: std::env::current_dir()?,
         })
     }
     pub fn piped(self, cfg: &Config) -> Result<Lease> {
@@ -179,6 +183,8 @@ impl Job {
                 budget,
                 stop,
                 worker: Some(worker),
+                _resources: self.resources,
+                workdir: self.workdir,
                 done: rx,
                 stdin: None,
                 stdout: None,
@@ -201,6 +207,8 @@ fn forget(home: &Path, id: &str) -> Result<()> {
 }
 
 pub struct Lease {
+    _resources: crate::isolation::Resources,
+    pub workdir: std::path::PathBuf,
     pub handle: LeaseHandle,
     pub budget: MemoryBudget,
     pub stdin: Option<pipe::Sender>,

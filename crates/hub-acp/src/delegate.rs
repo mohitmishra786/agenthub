@@ -6,6 +6,16 @@ use hub_store::Record;
 use uuid::Uuid;
 
 fn args(v: &Value) -> Result<(HarnessKind, &str, &str)> {
+    ensure!(
+        v.get("clone").is_none_or(Value::is_boolean),
+        "clone must be boolean"
+    );
+    ensure!(
+        v.get("sandbox").is_none_or(|s| s
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && !s.starts_with('-'))),
+        "invalid sandbox image"
+    );
     let harness = HarnessKind::parse(v["harness"].as_str().context("harness required")?)?;
     let mode = v["mode"].as_str().context("mode required")?;
     ensure!(
@@ -30,10 +40,13 @@ pub async fn request(cfg: &Config, v: &Value) -> Result<Value> {
             "invalid control directory"
         );
         let mut f = tempfile::NamedTempFile::new_in(&cfg.home)?;
-        serde_json::to_writer(
-            &mut f,
-            &json!({"harness":h.name(),"mode":mode,"capsule_id":id}),
-        )?;
+        let mut request = json!({"harness":h.name(),"mode":mode,"capsule_id":id});
+        for field in ["clone", "sandbox"] {
+            if let Some(value) = v.get(field) {
+                request[field] = value.clone();
+            }
+        }
+        serde_json::to_writer(&mut f, &request)?;
         f.as_file().sync_all()?;
         f.persist_noclobber(p)
             .context("one delegation already pending")?;
@@ -92,6 +105,19 @@ async fn execute(cfg: &Config, v: &Value) -> Result<Value> {
     let mut child_cfg = cfg.clone();
     child_cfg.traceparent = Some(format!("00-{trace}-{child}-01"));
     child_cfg.control = None;
+    child_cfg.clone_workspace |= v["clone"] == true;
+    if let Some(image) = v["sandbox"].as_str() {
+        ensure!(
+            cfg.sandbox
+                .as_deref()
+                .is_none_or(|required| required == image),
+            "sandbox image conflicts with parent"
+        );
+        child_cfg.sandbox = Some(image.into());
+    }
+    if mode == "test" {
+        child_cfg.harness_profile = "build".into();
+    }
     let mut shell = Shell::new(child_cfg, h);
     shell.wake(h, id)?;
     let result = shell
@@ -132,4 +158,21 @@ pub async fn resume(sh: &mut Shell, root: &Path, v: &Value) -> Result<String> {
         ),
     };
     sh.ask(&msg).await
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    #[test]
+    fn validate_before_queue_or_execution() {
+        let mut request = json!({"harness":"claude","mode":"test","capsule_id":"c","clone":true,"sandbox":"linux:1"});
+        assert!(args(&request).is_ok());
+        request["clone"] = json!("true");
+        assert!(args(&request).is_err());
+        request["clone"] = json!(false);
+        for bad in [json!(""), json!("-option"), json!(true)] {
+            request["sandbox"] = bad;
+            assert!(args(&request).is_err());
+        }
+    }
 }

@@ -48,7 +48,7 @@ pub fn install(name: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 pub fn command(cfg: &Config, port: u16, profile: &Path) -> Result<Command> {
-    let mut cmd = Command::new(discover(cfg, "chrome-headless-shell")?);
+    let mut cmd = Command::new(discover(cfg, "chrome-headless-shell")?.canonicalize()?);
     cmd.args([
         "--headless",
         "--no-first-run",

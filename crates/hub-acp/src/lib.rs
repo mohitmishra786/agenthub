@@ -37,6 +37,8 @@ fn job(cfg: &Config, name: &str, args: &[String], watch: Watch) -> Result<Job> {
         cmd.env("TRACEPARENT", trace);
     }
     let mut job = Job::new(cmd, name, MemoryBudget::with_hard_limit(cfg.harness_mb, 0))?;
+    job.harness(cfg)?;
+    watch.root(job.workdir.clone());
     job.watch = Some(watch);
     Ok(job)
 }
@@ -111,8 +113,10 @@ impl Agent {
             .await?;
         let server =
             McpServerStdio::new("agenthub", std::env::current_exe()?).args(vec!["mcp".into()]);
-        let req = NewSessionRequest::new(std::env::current_dir()?)
-            .mcp_servers(vec![McpServer::Stdio(server)]);
+        let mut req = NewSessionRequest::new(a.lease.workdir.clone());
+        if cfg.sandbox.is_none() && !cfg.clone_workspace && cfg.harness_profile == "workspace" {
+            req = req.mcp_servers(vec![McpServer::Stdio(server)]);
+        }
         let (res, _) = a.rpc("session/new", req).await?;
         a.session = res["sessionId"]
             .as_str()
@@ -159,6 +163,16 @@ async fn native(cfg: &Config, h: HarnessKind, text: &str, watch: Watch) -> Resul
     }
     let status = lease.wait().await?;
     ensure!(status.success(), "{} exited with {status}", h.name());
+    if cfg.clone_workspace {
+        let id = snapshot(
+            &Store::open(&cfg.home)?,
+            &lease.workdir,
+            h.name(),
+            text,
+            true,
+        )?;
+        eprintln!("Clone capsule: {id}");
+    }
     Ok(clean(&result))
 }
 pub struct Shell {
@@ -211,7 +225,10 @@ impl Shell {
             if let Some(args) = args {
                 match Agent::start(&self.cfg, self.harness, &args, watch()?).await {
                     Ok(a) => self.agent = Some(a),
-                    Err(e) if !self.cfg.acp.contains_key(self.harness.name()) => {
+                    Err(e)
+                        if self.cfg.sandbox.is_none()
+                            && !self.cfg.acp.contains_key(self.harness.name()) =>
+                    {
                         eprintln!("ACP unavailable ({e}), using native CLI")
                     }
                     Err(e) => return Err(e),
@@ -220,7 +237,7 @@ impl Shell {
         }
         let out = if let Some(a) = &mut self.agent {
             a.watch.context(
-                std::env::current_dir()?,
+                a.lease.workdir.clone(),
                 a.session.clone(),
                 self.goal.clone(),
             );
@@ -241,7 +258,10 @@ impl Shell {
     pub async fn hibernate(&mut self, root: &Path, partial: bool) -> Result<String> {
         let id = snapshot(
             &Store::open(&self.cfg.home)?,
-            root,
+            self.agent
+                .as_ref()
+                .filter(|_| self.cfg.clone_workspace)
+                .map_or(root, |a| a.lease.workdir.as_path()),
             self.agent
                 .as_ref()
                 .map(|a| a.session.as_str())
@@ -339,6 +359,7 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
             }
             match result {
                 Ok(out) => println!("{out}"),
+                Err(e) if sh.cfg.sandbox.is_some() || sh.cfg.clone_workspace => return Err(e),
                 Err(e) => eprintln!("{e:#}"),
             }
         }

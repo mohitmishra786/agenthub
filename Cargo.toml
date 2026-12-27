@@ -32,6 +32,8 @@ memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v
 memcage-lease = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
 memcage-watchdog = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
 memcage-seatbelt = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
+memcage-cache = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
+memcage-microvm = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
 
 hub-schema = { path = "crates/hub-schema" }
 hub-redact = { path = "crates/hub-redact" }

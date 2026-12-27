@@ -116,6 +116,7 @@ impl Engine {
                 }
             }
         }
+        let remote = !fetch::local(&url);
         let mut errors = vec![];
         for mode in modes(
             &self.cfg,
@@ -125,6 +126,7 @@ impl Engine {
         ) {
             if slot.as_ref().is_some_and(|w| {
                 w.mode != mode
+                    || w.remote != remote
                     || w.expired()
                     || (mode != Mode::Chrome && w.count >= RECYCLE_AFTER_CONTEXTS)
             }) && let Some(mut w) = slot.take()
@@ -133,7 +135,7 @@ impl Engine {
             }
             let run = async {
                 if slot.is_none() {
-                    *slot = Some(Worker::launch(self.cfg.clone(), mode).await?)
+                    *slot = Some(Worker::launch_for(self.cfg.clone(), mode, remote).await?)
                 }
                 let w = slot.as_mut().unwrap();
                 w.navigate(&url).await?;

@@ -287,3 +287,101 @@ fn linked_spans() -> Result<()> {
     assert!(child.wait()?.success());
     Ok(())
 }
+
+fn turn(home: &Path, args: &[&str], msb: &Path) -> Result<std::process::Output> {
+    let mut child = hub(home)
+        .current_dir(home.join("project"))
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("PNPM_CONFIG_STORE_DIR")
+        .env_remove("SCCACHE_DIR")
+        .env("UV_CACHE_DIR", home.join("override"))
+        .env("TEST_SECRET", "private")
+        .env("MEMCAGE_MSB", msb)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    writeln!(child.stdin.take().unwrap(), "hello")?;
+    Ok(child.wait_with_output()?)
+}
+#[test]
+fn shared_caches_and_throwaway_clone() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path().canonicalize()?;
+    let project = home.join("project");
+    fs::create_dir(&project)?;
+    fs::write(project.join("file"), "original")?;
+    configure(
+        &home,
+        "claude",
+        "native",
+        r#"
+set -eu
+test -z "${TEST_SECRET:-}"
+test -d "$SCCACHE_DIR" && test -d "$PNPM_CONFIG_STORE_DIR" || exit 1
+test "$UV_CACHE_DIR" = "$HOME/override"
+test -d "$CARGO_TARGET_DIR"
+test "$(cat file)" = original
+echo changed >file
+printf '{"result":"%s"}\n' "$CARGO_TARGET_DIR"
+"#,
+    )?;
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let out = turn(
+            &home,
+            &["--profile", "build", "--clone"],
+            &home.join("missing"),
+        )?;
+        ensure!(out.status.success(), "{out:?}");
+        if cfg!(target_os = "linux") {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("Copied workspace"));
+        }
+        targets.push(String::from_utf8(out.stdout)?);
+        assert_eq!(fs::read_to_string(project.join("file"))?, "original");
+        assert_eq!(fs::read_dir(home.join("runtime/scratch"))?.count(), 0);
+    }
+    assert!(!targets[0].trim().is_empty());
+    assert_eq!(targets[0], targets[1]);
+    fs::create_dir(project.join(".ssh"))?;
+    let out = turn(&home, &["--clone"], &home.join("missing"))?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("credential-containing"));
+    Ok(())
+}
+#[test]
+fn vm_command_and_no_native_fallback() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path().canonicalize()?;
+    fs::create_dir(home.join("project"))?;
+    configure(&home, "claude", "native", "touch host-executed")?;
+    let msb = home.join("msb");
+    let args = ["--sandbox", "example/linux:1"];
+    let failed = turn(&home, &args, &msb)?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("MEMCAGE_MSB"));
+    fs::write(
+        &msb,
+        r#"#!/bin/sh
+echo "$@" > "$HOME/args"
+echo '{"result":"vm"}'
+"#,
+    )?;
+    fs::set_permissions(&msb, fs::Permissions::from_mode(0o700))?;
+    let out = turn(&home, &args, &msb)?;
+    ensure!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "vm");
+    let line = fs::read_to_string(home.join("args"))?;
+    for arg in [
+        "--net none",
+        "--mount-dir",
+        "--memory 4096M",
+        "CARGO_TARGET_DIR=",
+        "example/linux:1 -- /bin/sh",
+    ] {
+        assert!(line.contains(arg), "{line}");
+    }
+    assert!(!home.join("project/host-executed").exists());
+    Ok(())
+}

@@ -20,6 +20,18 @@ enum Format {
     about = "Local agent telemetry and sessions. Defaults to the interactive ACP shell."
 )]
 struct Cli {
+    /// Use a disposable workspace for each leased workload.
+    #[arg(long = "clone", global = true)]
+    clone_workspace: bool,
+    /// Run in an OCI image through memcage and msb.
+    #[arg(long, global = true, value_name = "IMAGE")]
+    sandbox: Option<String>,
+    /// Grant networking to the harness or guest.
+    #[arg(long,global=true,value_parser=["deny","localhost","allow"])]
+    net: Option<String>,
+    /// Native Seatbelt profile.
+    #[arg(long,global=true,value_parser=["workspace","build"])]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -152,12 +164,48 @@ fn main() -> anyhow::Result<()> {
     {
         return hook("SessionStart", Format::GeminiJson);
     }
-    let cmd = Cli::parse().command;
+    let cli = Cli::parse();
+    let cmd = cli.command;
+    let workload = matches!(cmd, None | Some(Command::Attach { .. } | Command::Mcp));
+    anyhow::ensure!(
+        workload
+            || (!cli.clone_workspace
+                && cli.sandbox.is_none()
+                && cli.net.is_none()
+                && cli.profile.is_none()),
+        "isolation options apply to the shell, attach or mcp"
+    );
+    anyhow::ensure!(
+        cli.sandbox
+            .as_deref()
+            .is_none_or(|image| !image.trim().is_empty() && !image.starts_with('-')),
+        "invalid sandbox image"
+    );
+    let configured = || -> anyhow::Result<Config> {
+        let mut cfg = Config::load()?;
+        cfg.clone_workspace = cli.clone_workspace;
+        cfg.sandbox = cli.sandbox;
+        if let Some(profile) = cli.profile {
+            cfg.harness_profile = profile;
+        }
+        if let Some(net) = cli.net {
+            if cfg.sandbox.is_some() {
+                cfg.sandbox_network = net;
+            } else {
+                cfg.harness_network = Some(net);
+            }
+        }
+        Ok(cfg)
+    };
     if matches!(
         cmd,
         None | Some(Command::Daemon { .. } | Command::Attach { .. } | Command::Mcp)
     ) {
-        hub_capsule::lease::recover(&Config::location()?)?;
+        // A nested stdio server is already inside its parent's lease and
+        // has no right to open the authoritative lease database.
+        if !matches!(cmd, Some(Command::Mcp)) || std::env::var_os("AGENTHUB_CONTROL").is_none() {
+            hub_capsule::lease::recover(&Config::location()?)?;
+        }
     }
     tracing::debug!(
         tools = hub_mcp::MEMORY_TOOLS.len(),
@@ -199,15 +247,15 @@ fn main() -> anyhow::Result<()> {
             )?
         ),
         Some(Command::Attach { harness, .. }) => {
-            let cfg = Config::load()?;
+            let cfg = configured()?;
             let _lock = hub_acp::delegate::exclusive(&cfg)?;
             runtime()?.block_on(hub_acp::raw(
                 &cfg,
                 hub_schema::HarnessKind::parse(harness.as_deref().unwrap_or(&cfg.harness))?,
             ))?;
         }
-        Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(Config::load()?))?,
-        None => runtime()?.block_on(hub_acp::shell(Config::load()?))?,
+        Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(configured()?))?,
+        None => runtime()?.block_on(hub_acp::shell(configured()?))?,
         Some(Command::Setup { name, binary }) => hub_web::chrome::install(&name, &binary)?,
         Some(Command::Bench {
             mock,

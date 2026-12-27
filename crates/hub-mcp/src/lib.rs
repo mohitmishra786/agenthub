@@ -29,7 +29,7 @@ pub fn tools() -> Vec<Tool> {
         ("read_blob","Read scrubbed evidence",json!({"id":string}),"id"),
         ("capsule_read","Read a handoff",json!({"id":string}),"id"),
         ("capsule_write","Save a handoff",json!({"capsule":{"type":"object"},"session":string}),"capsule"),
-        ("delegate","Run a sequential child from a capsule",json!({"harness":string,"mode":{"enum":["implement","review","test","sequential"]},"capsule_id":string}),"harness"),
+        ("delegate","Run a sequential child from a capsule",json!({"harness":string,"mode":{"enum":["implement","review","test","sequential"]},"capsule_id":string,"clone":{"type":"boolean"},"sandbox":{"type":"string","minLength":1}}),"harness"),
         ("web_search","Search the web",json!({"query":string}),"query"),
         ("web_fetch","Fetch readable text",json!({"url":string}),"url"),
         ("ui_inspect","Get interactive @e refs",json!({"url":string,"layout":{"type":"boolean"},"reason":string}),"url"),

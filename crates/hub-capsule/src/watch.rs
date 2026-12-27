@@ -38,6 +38,9 @@ impl Watch {
             events,
         })))
     }
+    pub fn root(&self, root: PathBuf) {
+        self.0.context.lock().unwrap().0 = root;
+    }
     pub fn context(&self, root: PathBuf, session: String, goal: String) {
         *self.0.context.lock().unwrap() = (root, session, goal);
     }

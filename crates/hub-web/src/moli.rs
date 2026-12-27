@@ -1,5 +1,5 @@
 //! Flattened CDP sessions for ephemeral Moli and Chrome contexts.
-use crate::{chrome, fetch};
+use crate::{binding, chrome, fetch};
 use anyhow::{Context, Result, ensure};
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, NavigateParams};
 use futures_util::{SinkExt, StreamExt};
@@ -74,7 +74,12 @@ impl Cdp {
     pub async fn connect(cfg: Arc<Config>, ws: &str) -> Result<Self> {
         let url = Url::parse(ws)?;
         ensure!(
-            url.scheme() == "ws" && fetch::local(&url),
+            url.scheme() == "ws"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
             "CDP must use local WebSocket"
         );
         let (mut socket, _) = connect_async(ws).await?;
@@ -265,9 +270,13 @@ pub struct Worker {
     lease: Lease,
     context: Option<String>,
     _profile: tempfile::TempDir,
+    pub(crate) remote: bool,
 }
 impl Worker {
     pub async fn launch(cfg: Arc<Config>, mode: Mode) -> Result<Self> {
+        Self::launch_for(cfg, mode, false).await
+    }
+    pub(crate) async fn launch_for(cfg: Arc<Config>, mode: Mode, remote: bool) -> Result<Self> {
         let dir = chrome::root()?;
         hub_schema::private_dir(&dir)?;
         let profile = tempfile::tempdir_in(&dir)?;
@@ -281,15 +290,18 @@ impl Worker {
                 cfg.chrome_idle,
             )
         } else {
-            let mut cmd = Command::new(chrome::discover(&cfg, "moli")?);
-            cmd.args(["serve", "--port", &port.to_string()]);
+            let binary = chrome::discover(&cfg, "moli")?.canonicalize()?;
+            binding::probe(&cfg, &binary, profile.path()).await?;
+            let mut cmd = Command::new(binary);
+            cmd.args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()]);
             if mode == Mode::Layout {
                 cmd.arg("--layout");
             }
             (cmd, cfg.moli_mb, cfg.moli_idle)
         };
-        let mut lease =
-            Job::new(cmd, "browser", MemoryBudget::with_hard_limit(mb, ttl))?.piped(&cfg)?;
+        let mut job = Job::new(cmd, "browser", MemoryBudget::with_hard_limit(mb, ttl))?;
+        job.browser(&cfg, profile.path(), remote)?;
+        let mut lease = job.piped(&cfg)?;
         if let Some(mut out) = lease.stdout.take() {
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
@@ -310,7 +322,7 @@ impl Worker {
             }
             sleep(Duration::from_millis(25)).await;
         };
-        ensure!(Url::parse(&ws)?.port() == Some(port), "unexpected CDP port");
+        binding::endpoint(&ws, port)?;
         let cdp = Cdp::connect(cfg, &ws).await?;
         if mode == Mode::Chrome {
             // Check compatibility with the Chrome protocol before opening a context.
@@ -328,6 +340,7 @@ impl Worker {
             lease,
             context: None,
             _profile: profile,
+            remote,
         })
     }
     pub async fn navigate(&mut self, url: &Url) -> Result<()> {
