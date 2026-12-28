@@ -27,6 +27,45 @@ fn hooks(gemini: bool) -> Value {
     }
     hooks
 }
+fn xml_path(path: &Path) -> Result<String> {
+    let path = path.to_str().context("launchd needs UTF-8 paths")?;
+    ensure!(
+        Path::new(path).is_absolute() && !path.chars().any(char::is_control),
+        "launchd needs absolute paths without control characters"
+    );
+    Ok(path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;"))
+}
+
+fn launch_agent() -> Result<String> {
+    let executable = xml_path(&std::env::current_exe()?)?;
+    let home = std::env::var_os("HOME").context("HOME is required for launchd")?;
+    let bin = xml_path(&Path::new(&home).join(".local/bin"))?;
+    ensure!(!bin.contains(':'), "invalid PATH component");
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>agenthub.launchd</string>
+    <key>ProgramArguments</key>
+    <array><string>{executable}</string><string>daemon</string><string>--quiet</string></array>
+    <key>ProcessType</key><string>Background</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>30</integer>
+    <key>Umask</key><integer>63</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>{bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>"#
+    ))
+}
+
 fn snippets() -> Result<Vec<Snippet>> {
     let mcp = json!({"agenthub":{"command":"hub","args":["mcp"]}});
     let settings = json!({
@@ -41,6 +80,11 @@ fn snippets() -> Result<Vec<Snippet>> {
     let opencode =
         json!({"mcp":{"agenthub":{"type":"local","command":["hub","mcp"],"enabled":true}}});
     let files = [
+        Snippet{
+            file:"agenthub.launchd.plist",
+            target:"Optional macOS LaunchAgent (review before installing)",
+            content:launch_agent()?,
+        },
         Snippet {
             file: "claude-mcp.snippet.json",
             target: ".mcp.json (or run claude mcp add --scope project --transport stdio agenthub -- hub mcp)",

@@ -86,7 +86,7 @@ impl Store {
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
         let db = Connection::open(p)?;
         db.busy_timeout(Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024;")?;
         if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
             db.execute_batch(include_str!("schema.sql"))?;
         }

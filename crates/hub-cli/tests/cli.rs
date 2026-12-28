@@ -108,7 +108,12 @@ fn mcp_stdio() -> Result<()> {
 #[test]
 fn loopback_benchmarks() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let v = run(dir.path(), &["bench", "--mock"])?;
+    let result = hub(dir.path())
+        .env_remove("AGENTHUB_MOCK_MOLI_BLOCK")
+        .args(["bench", "--mock"])
+        .output()?;
+    ensure!(result.status.success(), "{result:?}");
+    let v: Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(v["mock"], true);
     assert_eq!(v["cold"].as_array().unwrap().len(), 2);
     assert_eq!(v["hydration"]["urls"], 20);
@@ -604,5 +609,18 @@ fn once_trains_after_backfill_and_vacuum_is_explicit() -> Result<()> {
     let done = run(t.path(), &["gc", "--vacuum"])?;
     assert!(done["vacuum"]["after_bytes"].is_number());
     assert_eq!(run(t.path(), &["stats"])?["by_source"][0]["records"], 1000);
+    Ok(())
+}
+
+#[test]
+fn moli_advertised_host_file_block_is_required_by_mock() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let result = hub(t.path())
+        .env("AGENTHUB_MOCK_MOLI_BLOCK", "1")
+        .args(["bench", "--mock"])
+        .output()?;
+    ensure!(result.status.success(), "{result:?}");
+    let v: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(v["soak"]["reaped"], true);
     Ok(())
 }

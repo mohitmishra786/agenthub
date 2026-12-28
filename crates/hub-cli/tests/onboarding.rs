@@ -292,7 +292,7 @@ fn init_valid_vendor_settings() -> Result<()> {
     let dir = home.path().canonicalize()?.join("snippets");
     let out = write(&home, &dir)?;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(fs::read_dir(&dir)?.count(), 6);
+    assert_eq!(fs::read_dir(&dir)?.count(), 7);
     for entry in fs::read_dir(&dir)? {
         assert_eq!(entry?.metadata()?.permissions().mode() & 0o777, 0o600);
     }
@@ -519,5 +519,62 @@ fn doctor_distinguishes_msb_discovery_and_invalid_policy() -> Result<()> {
         1,
     )?;
     assert_eq!(check(&invalid, "config")["status"], "error");
+    Ok(())
+}
+
+#[test]
+fn private_launch_agent_is_only_a_snippet() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    let dir = root.join("preview");
+    let result = hub(&home)
+        .env("HOME", root.join("a & b"))
+        .args(["init", "--write"])
+        .arg(&dir)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let file = dir.join("agenthub.launchd.plist");
+    let xml = fs::read_to_string(&file)?;
+    for piece in [
+        "a &amp; b/.local/bin",
+        "<string>daemon</string>",
+        "<string>--quiet</string>",
+        "<key>ThrottleInterval</key>",
+        "<key>RunAtLoad</key><true/>",
+        "<key>KeepAlive</key><true/>",
+        "<string>Background</string>",
+        "<array><string>/",
+    ] {
+        assert!(xml.contains(piece), "{piece}");
+    }
+    assert!(!xml.contains("StandardOutPath") && !xml.contains("StandardErrorPath"));
+    assert!(!root.join("Library").exists());
+    #[cfg(target_os = "macos")]
+    assert!(
+        Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(&file)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn quiet_daemon_discards_diagnostics_without_creating_logs() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join(".claude/projects/demo");
+    fs::create_dir_all(&path)?;
+    fs::write(path.join("bad.jsonl"), "invalid\n".repeat(100))?;
+    let result = hub(&home).args(["daemon", "--quiet", "--once"]).output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    let db = hub_store::Store::open(&home.path().join("state"))?;
+    assert_eq!(
+        db.db
+            .query_row("SELECT count(*) FROM corruptions", [], |r| r
+                .get::<_, i64>(0))?,
+        100
+    );
     Ok(())
 }

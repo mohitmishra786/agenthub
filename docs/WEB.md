@@ -22,7 +22,9 @@ navigation. Ref IDs belong to the current document and can change after actions.
 
 Each real launch needs macOS Seatbelt and a private GuiTier4 profile.
 Moli must list `--host` in `moli serve --help`. The probe runs inside
-the sandbox and is cached by binary path and file identity. Both browsers
+the sandbox and is cached by binary path and file identity. When the binary
+advertises `--block-host-file-access`, the launcher passes it to both DOM and
+layout workers. Seatbelt confinement is required in either case. Both browsers
 bind an ephemeral port on `127.0.0.1`. The returned WebSocket endpoint
 must match the requested address and port exactly.
 

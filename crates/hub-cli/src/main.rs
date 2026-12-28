@@ -58,6 +58,9 @@ enum Command {
     },
     /// Run the local telemetry receiver and log tailer.
     Daemon {
+        /// Discard process output, including diagnostics, for unattended use.
+        #[arg(long)]
+        quiet: bool,
         #[arg(long)]
         prune: bool,
         #[arg(long)]
@@ -190,6 +193,11 @@ fn main() -> anyhow::Result<()> {
     }
     let cli = Cli::parse();
     let cmd = cli.command;
+    if matches!(cmd, Some(Command::Daemon { quiet: true, .. })) {
+        let sink = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        rustix::stdio::dup2_stderr(&sink)?;
+        rustix::stdio::dup2_stdout(&sink)?;
+    }
     let workload = matches!(cmd, None | Some(Command::Attach { .. } | Command::Mcp));
     anyhow::ensure!(
         workload
@@ -245,6 +253,7 @@ fn main() -> anyhow::Result<()> {
             prune,
             dry_run,
             once,
+            ..
         }) => {
             let mut cfg = Config::load()?;
             cfg.prune |= prune || dry_run;
@@ -325,6 +334,7 @@ mod tests {
                     prune: false,
                     dry_run: false,
                     once: false,
+                    quiet: false,
                 },
             ),
             ("mcp", Command::Mcp),

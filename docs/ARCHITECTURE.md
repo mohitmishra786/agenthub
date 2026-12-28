@@ -138,6 +138,17 @@ orphans through memcage. GC also handles abandoned scratch, unlocked build
 caches above 10 GiB and expired archive data. Legacy hub lease entries
 only protect pruning.
 
+### Archive and ingest in agenthub v0.1.1
+
+The version 6 migration projects scrubbed content into two bounded FTS5
+columns (1,536 literal bytes and 512 expansion bytes). The version 7 migration
+records the initial vendor inventory, historical boundaries and pending
+OpenCode rows. Both retain the original archive and progress records.
+OpenCode reads a private DB/WAL pair and creates its own SHM. Only the
+agenthub database is eligible for checkpoint or vacuum. SQLite uses a
+1 MiB page cache per connection and ingest discards oversized batch buffers.
+A burst can trigger an opportunistic WAL truncate without waiting for readers.
+
 ### Flow A: 16 GB Hibernate-to-Capsule (Switching Harnesses)
 
 ```mermaid

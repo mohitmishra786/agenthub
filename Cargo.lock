@@ -1468,7 +1468,7 @@ checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "hub-acp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "hub-adapters"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hub-redact",
@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "hub-capsule"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hub-redact",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "hub-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "hub-hook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hub-redact",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "hub-ingest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "hub-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hub-acp",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "hub-redact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "regex",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "hub-schema"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "hub-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "hub-trace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hub-redact",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "hub-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",

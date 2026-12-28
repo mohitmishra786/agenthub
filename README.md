@@ -41,17 +41,18 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub` | Interactive shell. Use `/switch gemini` or `/quit` in a Git worktree. |
 | `hub doctor [--json]` | Inspect permissions, SQLite, OTLP, tools, logs, search credentials and runtime capabilities without changing state. |
 | `hub init [--dry-run]` | Preview MCP, hook and OTLP snippets for all four harnesses. |
-| `hub init --write ./snippets` | Create six reviewable snippet files in an explicit directory. |
+| `hub init --write ./snippets` | Create six vendor snippets and an optional LaunchAgent plist in a review directory. |
 | `hub daemon` | Listen on `127.0.0.1:4318` and poll local vendor logs. |
 | `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
-| `hub stats` | Show record and token counts, indexed spans and dropped batches. |
+| `hub stats` | Report usage, spans, dropped batches and logical vs allocated storage. |
 | `hub hook SessionStart` | Read a cached summary. PostToolUse and SessionEnd accept JSON on stdin. Kebab-case names such as `session-start` also work. |
 | `hub handoff "Fix the test" --session run1` | Persist a scrubbed handoff and print its ID. |
 | `hub attach --raw codex` | Start a wrapped native PTY. This opens a new terminal session. |
 | `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
 | `hub export` | Stream NDJSON. Add `--include-blobs` to include scrubbed bodies. |
 | `hub gc --days 30 --dry-run` | Preview archive expiry, orphan recovery, scratch cleanup and cache eviction. |
+| `hub gc --vacuum --dry-run` | Estimate SQLite space requirements. Remove the dry-run flag to compact while the daemon is stopped. |
 | `hub bench --mock` | Exercise all five scenarios with local browser doubles. |
 
 See the [browser guide](docs/WEB.md) and [benchmark guide](benches/README.md).
@@ -77,6 +78,18 @@ It never edits vendor settings. Put `hub` on the harness PATH and start
 `AfterTool` and passes `--format gemini-json` on all three lifecycle hooks
 to keep stdout a single JSON object. Both can read the cached
 `SessionStart` context without opening SQLite.
+
+### Optional macOS background service
+
+`hub init --write ./snippets` emits `agenthub.launchd.plist` for review.
+Generate it from the installed executable. The file contains its absolute path
+and a PATH including the current user's `~/.local/bin`. It uses Background,
+RunAtLoad, KeepAlive and a 30-second restart throttle. It runs
+`hub daemon --quiet`, which discards both output streams inside the process.
+No growing log file is involved. Run the daemon in the foreground without
+`--quiet` to diagnose startup errors. Review the environment and storage
+location before opting in. The snippet does not inherit shell overrides.
+Agenthub never installs or starts a LaunchAgent.
 
 ### Running isolated workloads
 
@@ -135,7 +148,13 @@ moli_idle = 90
 chrome_idle = 60
 
 [logs]
-claude = ["/absolute/path/to/logs"]
+backfill_days = 7
+tail_only = false
+# claude = ["/absolute/path/to/logs"]  # [] disables this vendor
+
+[logs.overrides.codex]
+backfill_days = 14
+tail_only = false
 
 [acp]
 codex = ["/absolute/path/to/your-acp-adapter"]
@@ -165,8 +184,19 @@ OpenCode ingest supports the `session_message` and the older `message` layout.
 The daemon gives each harness a one-second turn and reads recent logs first.
 Input tokens include cache reads and writes. Output tokens include reasoning.
 Usage that a vendor repeats for one response counts once.
-The immutable SQLite reader sees checkpointed rows only. Changing vendor
-schemas can cause records to be skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
+On the first inventory per enabled vendor, the default history window is seven
+days. `backfill_days = 0` includes all history. `tail_only = true` skips the
+existing prefix. Overrides use the names claude, codex, gemini and opencode.
+Changing these settings does not rewind existing checkpoints. New files and
+appends are ingested even if backdated. A skipped prefix permanently disqualifies
+its file from pruning. File filters use modification time. OpenCode uses
+message update timestamps in milliseconds when available. Unknown timestamps
+are included in window mode. Unfinished assistants are revisited separately.
+
+OpenCode scans an isolated DB and WAL snapshot using APFS clones where
+available. Ordinary copies are limited to 256 MiB per pair. SQLite rebuilds
+SHM privately. Unstable snapshots are retried and an unsuccessful scan leaves
+the original cursor in place. Unknown vendor schemas can cause records to be skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
 
 Archival is lossless after redaction. Secret detection is heuristic. Review
 exports before sharing them. Pruning defaults off, requires a complete JSONL
@@ -177,8 +207,27 @@ are excluded from automatic pruning, as are unfinished or ambiguous turns.
 The pruner cannot detect every external writer. Retention is indefinite unless a
 cutoff is supplied to GC or configured with `retention_days`. Dictionary
 training uses 900 samples for training and 100 for validation and requires
-a 10% reduction including frame overhead. Preserve the entire state directory,
+a 10% reduction including frame overhead. A completed backfill, including
+`hub daemon --once`, can train a dictionary for subsequent writes. Preserve the entire state directory,
 including `blobs/dicts`, when backing up or restoring.
+
+### Storage and upgrades
+
+Version 0.1.1 rebuilds the search index transactionally on first open.
+Keep spare disk space for migration. Indexing keeps up to 1,536 UTF-8 bytes
+of literals and 512 bytes of expanded terms per record. Paths, identifiers
+and errors get priority. Search can miss words outside this excerpt.
+The full redacted payload remains available through the CAS.
+
+`hub stats` reports file counts, logical bytes and allocated blocks separately
+for the database, WAL, SHM, blobs (including dictionaries) and their total.
+Allocated bytes can include space shared with other APFS clones.
+Deleting records frees SQLite pages for reuse. To return space to the
+filesystem, stop active sessions and the daemon and review
+`hub gc --days 30 --vacuum --dry-run`. The free-page estimate describes
+current fragmentation. The required space is twice the larger of the logical
+database and main file size plus 64 MiB. Actual compaction is explicit and
+holds the archive maintenance lock through retention and vacuum.
 
 ## Workspace map
 

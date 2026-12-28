@@ -42,6 +42,19 @@ pub(crate) fn finish_backfill(cfg: &Config) -> Result<()> {
     if db.train().is_err() {
         eprintln!("dictionary training failed, retaining previous codec");
     }
+    // The OTLP writer can keep WAL open after the tailer's connection closes.
+    // Only try after a burst. Never queue behind readers or block a writer.
+    if cfg
+        .home
+        .join("state.db-wal")
+        .metadata()
+        .is_ok_and(|m| m.len() >= 4 * 1024 * 1024)
+    {
+        db.db.busy_timeout(Duration::ZERO)?;
+        let _ = db
+            .db
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+    }
     Ok(())
 }
 /// Give each harness one time slice. Return whether all logs were read to the end.
@@ -538,6 +551,9 @@ fn tail_within(
             }
             Ok(true)
         })?;
+        if bytes.capacity() > 64 * 1024 {
+            bytes = Vec::new();
+        }
         if unread && budget.spent() {
             return Ok(false);
         }

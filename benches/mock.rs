@@ -17,9 +17,12 @@ pub fn configure(cfg: &mut Config, dir: &Path) -> Result<()> {
 # Both the sandboxed help probe and the CDP server must be unable to open
 # the hub database, even when the path is known.
 if [ "{}" = true ] && ( : < '{}/state/state.db' ) 2>/dev/null; then exit 1; fi
+block={}
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --help) echo "  --host HOST"; exit 0 ;;
+        serve) moli=1 ;;
+        --help) echo "  --host HOST"; if [ "$block" = true ]; then echo "  --block-host-file-access"; fi; exit 0 ;;
+        --block-host-file-access) test "$block" = true || exit 1; protected=1 ;;
         --host) shift; test "$1" = 127.0.0.1 || exit 1; bound=1 ;;
         --remote-debugging-address=127.0.0.1) bound=1 ;;
         --remote-debugging-port=*) port="${{1#*=}}" ;;
@@ -27,11 +30,13 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ "$moli" = 1 ] && [ "$block" = true ]; then test "$protected" = 1 || exit 1; fi
 test "$bound" = 1 && test "$port" != 9222 || exit 1
 exec '{}' bench --mock-cdp "$port"
 "#,
             cfg!(target_os = "macos"),
             dir.display().to_string().replace('\'', "'\\''"),
+            std::env::var_os("AGENTHUB_MOCK_MOLI_BLOCK").is_some(),
             binary.display().to_string().replace('\'', "'\\''")
         ),
     )?;
