@@ -1492,8 +1492,11 @@ dependencies = [
  "anyhow",
  "hub-redact",
  "hub-schema",
+ "memcage-core",
+ "memcage-microvm",
  "rusqlite",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

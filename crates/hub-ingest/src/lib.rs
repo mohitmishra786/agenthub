@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+mod history;
 pub mod tail;
 pub const OTLP_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4318);
 /// Time for each harness before the next one gets its turn.

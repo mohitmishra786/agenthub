@@ -422,8 +422,9 @@ fn opencode_session_message_layout() -> Result<()> {
     let before = fs::read(&p)?;
     tail(&f.db, OpenCode, &p, false, false)?;
     assert_eq!(before, fs::read(&p)?);
-    // The unfinished response and everything after it wait for the next scan.
-    assert_eq!(f.count("SELECT count(*) FROM records")?, 2);
+    // Only the unfinished response waits. Later rows are already searchable.
+    assert_eq!(f.count("SELECT count(*) FROM records")?, 3);
+    assert_eq!(f.count("SELECT count(*) FROM opencode_pending")?, 1);
     let blob: String = f.db.db.query_row(
         "SELECT blob FROM records WHERE tin=13 AND tout=7",
         [],

@@ -4,6 +4,7 @@ pub mod codex;
 pub mod discovery;
 pub mod gemini;
 pub mod opencode;
+mod opencode_copy;
 pub mod pruner;
 use hub_redact::Scrubbed;
 use hub_schema::HarnessKind;

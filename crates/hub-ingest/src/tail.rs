@@ -1,3 +1,4 @@
+use crate::history;
 use anyhow::{Result, ensure};
 use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner, usage_key};
 use hub_redact::{clean, identity, scrub};
@@ -65,6 +66,10 @@ pub fn pass(
             {
                 failed = Err(e);
             }
+        }
+        if let Err(error) = history::inventory(&db, cfg, kind, &files) {
+            failed = Err(error);
+            continue;
         }
         // Current sessions come before old ones.
         files.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
@@ -190,8 +195,28 @@ impl Log<'_> {
             },
         )
     }
+    fn opencode(&mut self, id: i64, value: opencode::Event) -> Result<()> {
+        match value {
+            opencode::Event::Skip => {}
+            opencode::Event::Pending => {
+                self.db.db.execute(
+                    "INSERT OR IGNORE INTO opencode_pending VALUES(?,?)",
+                    params![self.source, id],
+                )?;
+            }
+            opencode::Event::Complete(text) => {
+                self.ingest(id, &text)?;
+                self.db.db.execute(
+                    "DELETE FROM opencode_pending WHERE source=? AND off=?",
+                    params![self.source, id],
+                )?;
+            }
+        }
+        Ok(())
+    }
     fn blocked(&self) -> Result<bool> {
         Ok(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM leases)
+            OR EXISTS(SELECT 1 FROM historical WHERE file=?2)
             OR EXISTS(SELECT 1 FROM corruptions WHERE source=?1 OR file=?2)
             OR EXISTS(SELECT 1 FROM turn_states WHERE session IN (SELECT session FROM records WHERE source=?1)
                 AND state IN ('incomplete','unknown'))",params![self.source,self.file],|r|r.get(0))?)
@@ -262,6 +287,31 @@ fn read_complete(reader: &mut dyn BufRead, bytes: &mut Vec<u8>) -> Result<Option
     Ok(Some(n))
 }
 
+// Avoid copying an unchanged vendor DB every time the daemon wakes.
+fn database_stamp(path: &Path) -> Result<String> {
+    let mut stamp = String::new();
+    for suffix in ["", "-wal", "-journal"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        let m = match fs::symlink_metadata(file) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        stamp.push_str(&format!(
+            "{suffix}:{}:{}:{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        ));
+    }
+    Ok(hash(stamp.as_bytes()))
+}
+
 /// Limits of one transaction, which blocks other writers while it is open.
 const BATCH_RECORDS: usize = 256;
 const BATCH_TIME: Duration = Duration::from_millis(100);
@@ -282,11 +332,7 @@ fn tail_within(
     let meta = file.metadata()?;
     // A rollout keeps its identity when Codex compresses it.
     let packed = p.extension().is_some_and(|e| e == "zst");
-    let logical = if packed {
-        p.canonicalize()?.with_extension("")
-    } else {
-        p.canonicalize()?
-    };
+    let logical = history::logical(p)?;
     let ext = logical
         .extension()
         .and_then(|e| e.to_str())
@@ -312,7 +358,17 @@ fn tail_within(
     } else if ext == "jsonl" {
         BufReader::new(file.by_ref().take(4096)).read_until(b'\n', &mut prefix)?;
     }
+    let db_key = history::sqlite_key(&meta);
+    let mut stamp = String::new();
     let snapshot = if ext == "db" {
+        stamp = database_stamp(p)?;
+        if store
+            .db
+            .prepare("SELECT 1 FROM opencode_seen WHERE file=? AND stamp=?")?
+            .exists(params![db_key, stamp])?
+        {
+            return Ok(true);
+        }
         let Some(snapshot) = opencode::Snapshot::open(p)? else {
             return Ok(true);
         };
@@ -334,6 +390,25 @@ fn tail_within(
         .as_bytes(),
     );
     let mut offset = store.checkpoint(&source)?;
+    if offset == 0
+        && ext == "jsonl"
+        && let Some((boundary, lines, session, _)) =
+            history::boundary(store, &history::fingerprint(&logical, &prefix))?
+        && (packed || boundary as u64 <= meta.len())
+    {
+        store.batch(|| {
+            store.db.execute(
+                "INSERT OR IGNORE INTO checkpoints VALUES(?,?)",
+                params![source, boundary],
+            )?;
+            store.db.execute(
+                "INSERT OR IGNORE INTO log_positions VALUES(?,?,?)",
+                params![source, lines, session],
+            )?;
+            Ok(())
+        })?;
+        offset = store.checkpoint(&source)?;
+    }
     let position = store
         .db
         .query_row(
@@ -377,11 +452,31 @@ fn tail_within(
         line,
     };
     if let Some(snapshot) = snapshot {
-        while let Some(last) = store.batch(|| snapshot.read(offset, |i, v| log.ingest(i, &v)))? {
-            offset = last;
-            if budget.spent() {
-                return Ok(false);
+        let initial =
+            history::boundary(store, &db_key)?.map_or((0, 0), |(hi, _, _, cutoff)| (hi, cutoff));
+        let pending = store
+            .db
+            .prepare("SELECT off FROM opencode_pending WHERE source=?")?
+            .query_map([&log.source], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in pending {
+            store.batch(|| snapshot.read(id - 1, id, (0, 0), |i, v| log.opencode(i, v)))?;
+        }
+        while let Some(last)=store.batch(||{
+            let last=snapshot.read(offset,i64::MAX,initial,|i,v|log.opencode(i,v))?;
+            if let Some(id)=last {
+                store.db.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(source) DO UPDATE SET off=max(off,excluded.off)",params![log.source,id])?;
             }
+            Ok(last)
+        })? {
+            offset=last;
+            if budget.spent(){return Ok(false)}
+        }
+        if database_stamp(p)? == stamp {
+            store.db.execute(
+                "INSERT OR REPLACE INTO opencode_seen VALUES(?,?)",
+                params![db_key, stamp],
+            )?;
         }
         return Ok(true);
     }
@@ -392,6 +487,17 @@ fn tail_within(
             log.session = clean(id);
         }
         if let Some(messages) = v["messages"].as_array() {
+            if offset == 0
+                && let Some((n, _, _, _)) =
+                    history::boundary(store, &history::gemini_key(&logical, &v))?
+                && n <= messages.len() as i64
+            {
+                store.db.execute(
+                    "INSERT OR IGNORE INTO checkpoints VALUES(?,?)",
+                    params![log.source, n],
+                )?;
+                offset = n;
+            }
             for (i, m) in messages.iter().enumerate().skip(offset as usize) {
                 log.ingest(i as i64 + 1, &m.to_string())?;
             }

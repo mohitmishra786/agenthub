@@ -91,7 +91,7 @@ impl Store {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 6, "database was created by a newer version");
+        ensure!(version <= 7, "database was created by a newer version");
         if version < 2 {
             db.execute_batch(include_str!("v2.sql"))?;
         }
@@ -102,6 +102,9 @@ impl Store {
             db.execute_batch(include_str!("v5.sql"))?;
         }
         search::initialize(&db, home)?;
+        if version < 7 {
+            db.execute_batch(include_str!("v7.sql"))?;
+        }
         Ok(Self {
             db,
             blobs,

@@ -99,6 +99,54 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryOverride {
+    pub backfill_days: Option<u32>,
+    pub tail_only: Option<bool>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Logs {
+    pub backfill_days: u32,
+    pub tail_only: bool,
+    pub overrides: BTreeMap<String, HistoryOverride>,
+    #[serde(flatten)]
+    pub paths: BTreeMap<String, Vec<PathBuf>>,
+}
+impl Default for Logs {
+    fn default() -> Self {
+        Self {
+            backfill_days: 7,
+            tail_only: false,
+            overrides: BTreeMap::new(),
+            paths: BTreeMap::new(),
+        }
+    }
+}
+impl std::ops::Deref for Logs {
+    type Target = BTreeMap<String, Vec<PathBuf>>;
+    fn deref(&self) -> &Self::Target {
+        &self.paths
+    }
+}
+impl std::ops::DerefMut for Logs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.paths
+    }
+}
+impl Logs {
+    pub fn history(&self, h: HarnessKind) -> (u32, bool) {
+        let setting = self.overrides.get(h.name());
+        (
+            setting
+                .and_then(|s| s.backfill_days)
+                .unwrap_or(self.backfill_days),
+            setting.and_then(|s| s.tail_only).unwrap_or(self.tail_only),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -120,7 +168,7 @@ pub struct Config {
     pub sandbox_network: String,
     pub harness_read: Vec<PathBuf>,
     pub harness_write: Vec<PathBuf>,
-    pub logs: BTreeMap<String, Vec<PathBuf>>,
+    pub logs: Logs,
     pub prune: bool,
     pub retention_days: Option<u32>,
     pub machine_gb: u64,
@@ -157,7 +205,7 @@ impl Default for Config {
             sandbox_network: "deny".into(),
             harness_read: vec![],
             harness_write: vec![],
-            logs: BTreeMap::new(),
+            logs: Logs::default(),
             prune: false,
             retention_days: None,
             machine_gb: 16,
