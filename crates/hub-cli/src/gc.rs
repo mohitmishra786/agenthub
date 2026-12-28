@@ -9,8 +9,14 @@ use memcage_lease::{
 };
 use serde_json::{Value, json};
 
-pub fn run(days: Option<u32>, dry: bool) -> Result<Value> {
+pub fn run(days: Option<u32>, dry: bool, vacuum: bool) -> Result<Value> {
     let cfg = Config::inspect(Config::location()?)?;
+    let present = cfg.home.join("state.db").try_exists()?;
+    let (expired, plan) = if present {
+        hub_store::Store::open(&cfg.home)?.maintain(days.or(cfg.retention_days), dry, vacuum)?
+    } else {
+        (0, json!({"requested":vacuum,"skipped":true}))
+    };
     let path = StateDir::default_path()?;
     let mut orphans = json!({"skipped":true});
     let mut scratch = json!({"skipped":true});
@@ -40,13 +46,7 @@ pub fn run(days: Option<u32>, dry: bool) -> Result<Value> {
     } else {
         json!({"skipped":true})
     };
-    let present = cfg.home.join("state.db").try_exists()?;
-    let expired = if present {
-        hub_store::Store::open(&cfg.home)?.gc(days.or(cfg.retention_days), dry)?
-    } else {
-        0
-    };
-    Ok(json!({"dry_run":dry,"expired_blobs":expired,
+    Ok(json!({"dry_run":dry,"vacuum":plan,"expired_blobs":expired,
         "archive":{"skipped":!present,"expired_blobs":expired},
         "orphans":orphans,"scratch":scratch,"cache":cache}))
 }

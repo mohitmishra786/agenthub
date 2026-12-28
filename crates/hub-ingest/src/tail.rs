@@ -29,7 +29,19 @@ impl Budget<'_> {
 }
 /// Read every log to its end.
 pub fn scan(cfg: &Config, dry: bool) -> Result<()> {
-    pass(cfg, dry, None, None).map(|_| ())
+    pass(cfg, dry, None, None)?;
+    if !dry {
+        finish_backfill(cfg)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_backfill(cfg: &Config) -> Result<()> {
+    let db = Store::open(&cfg.home)?;
+    if db.train().is_err() {
+        eprintln!("dictionary training failed, retaining previous codec");
+    }
+    Ok(())
 }
 /// Give each harness one time slice. Return whether all logs were read to the end.
 pub fn pass(

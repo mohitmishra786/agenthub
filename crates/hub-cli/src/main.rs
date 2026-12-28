@@ -109,6 +109,9 @@ enum Command {
     },
     /// Sweep orphan leases, scratch, shared caches and expired archive data.
     Gc {
+        /// Compact the archive database after retention. Requires exclusive access.
+        #[arg(long)]
+        vacuum: bool,
         #[arg(long)]
         days: Option<u32>,
         #[arg(long)]
@@ -293,8 +296,12 @@ fn main() -> anyhow::Result<()> {
             hub_store::Store::open(&Config::load()?.home)?
                 .export(std::io::stdout().lock(), include_blobs)?
         }
-        Some(Command::Gc { days, dry_run }) => {
-            println!("{}", gc::run(days, dry_run)?);
+        Some(Command::Gc {
+            days,
+            dry_run,
+            vacuum,
+        }) => {
+            println!("{}", gc::run(days, dry_run, vacuum)?);
         }
     }
     Ok(())

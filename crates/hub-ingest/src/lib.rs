@@ -182,24 +182,13 @@ pub fn router(store: Store) -> Router {
 pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(OTLP_ADDR).await?;
     let app = router(Store::open(&cfg.home)?);
-    let training_home = cfg.home.clone();
-    tokio::spawn(async move {
-        loop {
-            let home = training_home.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || Store::open(&home)?.train()).await,
-                Ok(Ok(_))
-            ) {
-                eprintln!("dictionary training failed, retaining previous codec");
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
-        }
-    });
     // Exiting waits for blocking tasks, so a scan has to notice the shutdown.
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     tokio::spawn(async move {
         let cfg = Arc::new(cfg);
+        let mut backlog = true;
+        let mut trained = std::time::Instant::now();
         while !stopped.load(Ordering::Acquire) {
             let (c, s) = (cfg.clone(), stopped.clone());
             let caught_up = match tokio::task::spawn_blocking(move || {
@@ -214,8 +203,17 @@ pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
                 }
             };
             if caught_up {
+                if !dry
+                    && (backlog || trained.elapsed() >= Duration::from_secs(300))
+                    && !stopped.load(Ordering::Acquire)
+                {
+                    let c = cfg.clone();
+                    let _ = tokio::task::spawn_blocking(move || tail::finish_backfill(&c)).await;
+                    trained = std::time::Instant::now();
+                }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
+            backlog = !caught_up;
         }
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

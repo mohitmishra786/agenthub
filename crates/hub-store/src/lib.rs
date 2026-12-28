@@ -2,7 +2,9 @@
 mod activity;
 pub use activity::Activity;
 mod archive;
+mod excerpt;
 mod search;
+mod space;
 mod spans;
 use anyhow::{Result, ensure};
 use hub_redact::{Scrubbed, scrub};
@@ -89,17 +91,17 @@ impl Store {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 5, "database was created by a newer version");
+        ensure!(version <= 6, "database was created by a newer version");
         if version < 2 {
             db.execute_batch(include_str!("v2.sql"))?;
         }
         if version < 3 {
             db.execute_batch(include_str!("v3.sql"))?;
         }
-        search::initialize(&db)?;
         if version < 5 {
             db.execute_batch(include_str!("v5.sql"))?;
         }
+        search::initialize(&db, home)?;
         Ok(Self {
             db,
             blobs,
@@ -203,10 +205,10 @@ impl Store {
             if rec.source == "otlp/traces" {
                 spans::index(tx, row_id, rec.payload)?;
             }
-            let text = rec.payload.as_str();
+            let (text,expanded) = excerpt::project(rec.payload.as_str());
             tx.execute(
                 "INSERT INTO search(rowid,body,expanded) VALUES (?,?,?)",
-                params![row_id, text, terms(text)],
+                params![row_id, text, expanded],
             )?;
         }
         activity::advance(
@@ -245,7 +247,7 @@ impl Store {
         let mut s=self.db.prepare("SELECT origin,count(*),sum(tin),sum(tout) FROM records GROUP BY origin ORDER BY origin")?;
         let rows=s.query_map([],|r|Ok(json!({"origin":r.get::<_,String>(0)?,"records":r.get::<_,i64>(1)?,"tokens_in":r.get::<_,i64>(2)?,"tokens_out":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
-            json!({"by_source":rows,"span_count":self.db.query_row("SELECT count(*) FROM spans",[],|r|r.get::<_,i64>(0))?,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
+            json!({"storage":space::report(self.blobs.parent().unwrap())?,"by_source":rows,"span_count":self.db.query_row("SELECT count(*) FROM spans",[],|r|r.get::<_,i64>(0))?,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
         )
     }
 }

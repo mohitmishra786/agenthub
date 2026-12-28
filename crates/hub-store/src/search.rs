@@ -2,24 +2,32 @@
 use super::*;
 use rusqlite::{Transaction, TransactionBehavior, functions::FunctionFlags};
 
-pub(super) fn initialize(db: &Connection) -> Result<()> {
+pub(super) fn initialize(db: &Connection, home: &Path) -> Result<()> {
     db.create_scalar_function(
         "hub_exact",
         2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(exact(ctx.get_raw(0).as_str()?, ctx.get_raw(1).as_str()?)),
     )?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 4 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 6 {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 4 {
-            // Older rows already contain both literal and expanded text. Copy their
-            // complete searchable representation without reading or rewriting CAS.
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 6 {
+            if tx.prepare("SELECT 1 FROM search LIMIT 1")?.exists([])? {
+                space::check(&space::estimate(&tx, home)?)?;
+            }
+            tx.execute_batch("CREATE VIRTUAL TABLE search_v6 USING fts5(body,expanded)")?;
+            {
+                let mut source = tx.prepare("SELECT rowid,body FROM search ORDER BY rowid")?;
+                let mut rows = source.query([])?;
+                let mut insert =
+                    tx.prepare("INSERT INTO search_v6(rowid,body,expanded) VALUES(?,?,?)")?;
+                while let Some(row) = rows.next()? {
+                    let (body, expanded) = excerpt::project(row.get_ref(1)?.as_str()?);
+                    insert.execute(params![row.get::<_, i64>(0)?, body, expanded])?;
+                }
+            }
             tx.execute_batch(
-                "CREATE VIRTUAL TABLE search_v4 USING fts5(body,expanded);
-                INSERT INTO search_v4(rowid,body,expanded) SELECT rowid,body,'' FROM search;
-                DROP TABLE search;
-                ALTER TABLE search_v4 RENAME TO search;
-                PRAGMA user_version=4;",
+                "DROP TABLE search; ALTER TABLE search_v6 RENAME TO search; PRAGMA user_version=6;",
             )?;
         }
         tx.commit()?;
@@ -135,4 +143,44 @@ mod tests {
         assert!(store.search("parse\" OR *", 1)?.is_empty());
         Ok(())
     }
+}
+
+#[test]
+fn compact_upgrade_preserves_archive_and_cursor() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Store::open(tmp.path())?;
+    let text = format!(
+        "{} {} src/test/path.rs ERR_CONNECTION_REFUSED",
+        "abcd".repeat(60000),
+        "parseConfig ".repeat(300)
+    );
+    let full = scrub(&text);
+    let id = db.append(Record {
+        source: "input",
+        offset: 17,
+        session: "work",
+        origin: "test",
+        payload: &full,
+        tokens_in: 1,
+        tokens_out: 2,
+    })?;
+    db.db.execute(
+        "UPDATE search SET body=?,expanded=? WHERE rowid=1",
+        params![text, text],
+    )?;
+    db.db.execute_batch("PRAGMA user_version=5")?;
+    drop(db);
+    let mut db = Store::open(tmp.path())?;
+    let (a, b): (i64, i64) = db.db.query_row(
+        "SELECT length(CAST(body AS BLOB)),length(CAST(expanded AS BLOB)) FROM search",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert!(a <= 1536 && b <= 512);
+    assert_eq!(db.checkpoint("input")?, 17);
+    assert_eq!(db.get(&id)?, full.as_bytes());
+    assert_eq!(db.search("ERR_CONNECTION_REFUSED", 1)?[0]["blob"], id);
+    db.maintain(None, false, true)?;
+    assert!(tmp.path().join("state.db").metadata()?.len() < 240000);
+    Ok(())
 }

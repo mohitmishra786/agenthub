@@ -112,11 +112,38 @@ impl Store {
     /// Remove only known expired objects. Protect any remaining references,
     /// including those carried by archived handoff capsules.
     pub fn gc(&mut self, days: Option<u32>, dry: bool) -> Result<usize> {
+        Ok(self.maintain(days, dry, false)?.0)
+    }
+    pub fn maintain(
+        &mut self,
+        days: Option<u32>,
+        dry: bool,
+        vacuum: bool,
+    ) -> Result<(usize, Value)> {
         use anyhow::Context;
         self.maintenance
             .try_lock()
             .context("stop the daemon and active sessions before garbage collection")?;
-        let result = self.collect_expired(days, dry);
+        let result = (|| {
+            let mut report = json!({"requested":vacuum});
+            if vacuum {
+                report = space::estimate(&self.db, self.blobs.parent().unwrap())?;
+                report["requested"] = json!(true);
+                if !dry {
+                    space::check(&report)?;
+                }
+            }
+            let count = self.collect_expired(days, dry)?;
+            if vacuum && !dry {
+                space::check(&space::estimate(&self.db, self.blobs.parent().unwrap())?)?;
+                self.db
+                    .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+                report["after_bytes"] =
+                    space::estimate(&self.db, self.blobs.parent().unwrap())?["database_bytes"]
+                        .clone();
+            }
+            Ok((count, report))
+        })();
         self.maintenance.lock_shared()?;
         result
     }

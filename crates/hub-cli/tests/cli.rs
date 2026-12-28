@@ -580,3 +580,29 @@ fn daemon_stops_on_signals_during_a_backlog() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn once_trains_after_backfill_and_vacuum_is_explicit() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let dir = t.path().join(".claude/projects/demo");
+    fs::create_dir_all(&dir)?;
+    let mut log = fs::File::create(dir.join("sample.jsonl"))?;
+    for i in 0..1000 {
+        writeln!(
+            log,
+            "{}",
+            json!({"sessionId":"demo","number":i,"message":{"content":"Structured events contain paths, contextual data, observations, file names, output and trigger details. ".repeat(4)}})
+        )?;
+    }
+    drop(log);
+    let out = hub(t.path()).args(["daemon", "--once"]).output()?;
+    ensure!(out.status.success(), "{out:?}");
+    assert!(t.path().join("state/blobs/dicts/current").is_file());
+    let plan = run(t.path(), &["gc", "--vacuum", "--dry-run"])?;
+    assert_eq!(plan["vacuum"]["requested"], true);
+    assert!(plan["vacuum"]["after_bytes"].is_null());
+    let done = run(t.path(), &["gc", "--vacuum"])?;
+    assert!(done["vacuum"]["after_bytes"].is_number());
+    assert_eq!(run(t.path(), &["stats"])?["by_source"][0]["records"], 1000);
+    Ok(())
+}
