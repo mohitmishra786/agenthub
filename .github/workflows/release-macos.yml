@@ -28,11 +28,18 @@ jobs:
           cp target/aarch64-apple-darwin/release/hub "dist/$ASSET"
           version="$("dist/$ASSET" --version)"
           echo "$version"
+          expected=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          test "$version" = "hub $expected"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             test "$version" = "hub ${GITHUB_REF_NAME#v}"
           fi
           cd dist
           shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
+      - name: Verify ARM64 binary and isolated service behavior
+        run: |
+          lipo "dist/$ASSET" -verify_arch arm64
+          python3 scripts/verify-artifact.py "dist/$ASSET"
+          (cd dist && shasum -a 256 -c "$ASSET.sha256")
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ASSET }}

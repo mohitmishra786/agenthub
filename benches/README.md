@@ -35,3 +35,20 @@ Measurements use system commands where available. Missing macOS-only readings
 appear as null. Interpret RSS separately from physical footprint. The benchmark
 samples memory and descriptor counts, so it may miss brief peaks. Idle waiting
 uses the configured Moli timeout, 90 seconds by default.
+
+## Isolated binary verification
+
+Run `python3 scripts/verify-artifact.py /absolute/path/to/hub` from the
+repository root to exercise a candidate binary. The script supplies a fresh
+private home, synthetic vendor inputs and temporary memcage roots. It validates
+the generated plist, both startup hook formats, the default history cutoff,
+visibility of committed OpenCode WAL frames and the vacuum preview. It never
+loads a service or reads live vendor settings. Reported latency includes process
+startup over 100 launches per mode after a warm-up. Compare optimized binaries
+on the same host and distinguish these results from debug-build timings.
+
+For mixed storage comparisons, use the same fixture bytes and a new private
+home per run. Set `[logs]` with `backfill_days = 0` for the unlimited run.
+Use a separate fresh home for the seven-day run. Record `hub stats` before
+and after stopping the daemon so changes in WAL size are visible. Compare both
+logical and allocated bytes and record the number of ingested records.
