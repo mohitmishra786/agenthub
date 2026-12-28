@@ -59,31 +59,44 @@ pub struct Record<'a> {
     pub tokens_out: i64,
     pub payload: &'a Scrubbed,
 }
+fn lock_file(path: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?)
+}
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         private_dir(home)?;
-        let maintenance = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(home.join("maintenance.lock"))?;
+        let maintenance = lock_file(&home.join("maintenance.lock"))?;
         maintenance.lock_shared()?;
+        // Creating or upgrading the database takes several steps, and SQLite does
+        // not wait for the switch to WAL. Let one opener at a time through.
+        let setup = lock_file(&home.join("setup.lock"))?;
+        setup.lock()?;
         let blobs = home.join("blobs");
         private_dir(&blobs)?;
         private_dir(&blobs.join("dicts"))?;
         let p = home.join("state.db");
-        if p.try_exists()? {
-            ensure!(p.symlink_metadata()?.is_file(), "invalid database path");
+        // Closing any handle to the database drops the POSIX locks that SQLite holds
+        // on it in this process. Only open it here while nobody else can use it.
+        match p.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "invalid database path");
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&p)?;
+            }
+            Err(e) => return Err(e.into()),
         }
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&p)?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         let db = Connection::open(p)?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024;")?;
@@ -257,6 +270,28 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_first_opens_share_one_setup() -> Result<()> {
+        for _ in 0..20 {
+            let tmp = tempfile::tempdir()?;
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| -> Result<()> {
+                let opens: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            Store::open(tmp.path()).map(drop)
+                        })
+                    })
+                    .collect();
+                opens.into_iter().try_for_each(|open| open.join().unwrap())
+            })?;
+            let db = Store::open(tmp.path())?;
+            let version: i64 = db.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, 7);
+        }
+        Ok(())
+    }
     #[test]
     fn batch_is_atomic_and_repairs_blobs() -> Result<()> {
         let t = tempfile::tempdir()?;

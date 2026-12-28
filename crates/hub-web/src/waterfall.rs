@@ -85,6 +85,11 @@ impl Engine {
         if name == "ui_act" || (name == "ui_screenshot" && v["url"].is_null()) {
             let w = slot.as_mut().context("inspect a page first")?;
             w.last = Instant::now();
+            // Loading the page again with layout would lose the state of this one.
+            ensure!(
+                name == "ui_act" || w.mode != Mode::Dom,
+                "the current page has no layout, pass a url or inspect it with layout first"
+            );
             let result = timeout(H2_TIMEOUT, Self::interact(w, name, v, &self.cfg)).await;
             if result.is_err()
                 && let Some(mut expired) = slot.take()

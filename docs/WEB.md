@@ -15,8 +15,9 @@ the previous context. Separate MCP processes have separate lifetimes.
 Inspect returns compact references and a scrubbed DOM blob ID for `read_blob`.
 Use layout mode for hit testing, hover and geometry. Pass `reason` such as
 `animation`, `iframe` or `webfont` to select Chrome. A screenshot without
-a URL targets the current page. Use an explicit URL for a fresh layout
-navigation. Ref IDs belong to the current document and can change after actions.
+a URL targets the current page, which must have been opened with
+`"layout":true`, by an earlier screenshot or in Chrome. Use an explicit URL for
+a fresh layout navigation. Ref IDs belong to the current document and can change after actions.
 
 ## Browser isolation
 
