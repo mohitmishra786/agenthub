@@ -1,26 +1,42 @@
-import type { Plugin } from "@opencode-ai/plugin"
+// OpenCode 2 calls `setup`, OpenCode 1 calls `server`.
 import { spawn } from "node:child_process"
 
-export const Agenthub: Plugin = async ({ directory }) => {
-  const hook = (event: string, session_id: string, tool_name?: string) =>
-    new Promise<void>((resolve) => {
-      const child = spawn("hub", ["hook", event], {
-        cwd: directory, stdio: ["pipe", "ignore", "inherit"]
-      })
-      child.on("error", () => resolve())
-      child.on("close", () => resolve())
-      child.stdin.on("error", () => resolve())
-      child.stdin.end(JSON.stringify({ session_id, tool_name }))
+const hook = (cwd: string, event: string, session_id: string, tool_name?: string) =>
+  new Promise<void>((resolve) => {
+    const child = spawn("hub", ["hook", event], { cwd, stdio: ["pipe", "ignore", "inherit"] })
+    child.on("error", () => resolve())
+    child.on("close", () => resolve())
+    child.stdin.on("error", () => resolve())
+    child.stdin.end(JSON.stringify({ session_id, tool_name }))
+  })
+
+export default {
+  id: "agenthub",
+  setup: async (ctx: any) => {
+    const directory = ctx.location.directory
+    // Every open directory gets the delete events of the whole server.
+    const sessions = new Set<string>()
+    await ctx.tool.hook("execute.after", (event: any) => {
+      sessions.add(event.sessionID)
+      return hook(directory, "PostToolUse", event.sessionID, event.tool)
     })
-  return {
-    "tool.execute.after": async (input) => {
-      await hook("PostToolUse", input.sessionID, input.tool)
-    },
-    event: async ({ event }) => {
-      if (event.type === "session.created")
-        await hook("SessionStart", event.properties.info.id)
-      if (event.type === "session.deleted")
-        await hook("SessionEnd", event.properties.info.id)
+    const stop = new AbortController()
+    const watch = async () => {
+      const events = ctx.event.subscribe({ types: ["session.deleted"], signal: stop.signal })
+      for await (const event of events) {
+        if (event.type === "session.deleted" && sessions.delete(event.data.sessionID))
+          await hook(directory, "SessionEnd", event.data.sessionID)
+      }
     }
-  }
+    watch().catch(() => {})
+    return () => stop.abort()
+  },
+  server: async ({ directory }: any) => ({
+    "tool.execute.after": (input: any) =>
+      hook(directory, "PostToolUse", input.sessionID, input.tool),
+    event: async ({ event }: any) => {
+      if (event.type === "session.deleted")
+        await hook(directory, "SessionEnd", event.properties.info.id)
+    }
+  })
 }

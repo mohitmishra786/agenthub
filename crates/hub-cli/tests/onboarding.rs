@@ -326,9 +326,17 @@ fn init_valid_vendor_settings() -> Result<()> {
         read("opencode.snippet.json")?["mcp"]["agenthub"]["command"],
         json!(["hub", "mcp"])
     );
-    assert!(
-        fs::read_to_string(dir.join("opencode-plugin.snippet.txt"))?.contains("tool.execute.after")
-    );
+    let plugin = fs::read_to_string(dir.join("opencode-plugin.snippet.txt"))?;
+    for part in [
+        "export default {",
+        "id: \"agenthub\"",
+        "setup: async",
+        "\"execute.after\"",
+        "server: async",
+        "\"tool.execute.after\"",
+    ] {
+        assert!(plugin.contains(part), "missing {part}");
+    }
     let config = fs::read_to_string(dir.join("codex.snippet.toml"))?.parse::<toml::Table>()?;
     assert_eq!(
         config["mcp_servers"]["agenthub"]["command"].as_str(),
