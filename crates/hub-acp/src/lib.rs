@@ -1,7 +1,9 @@
 //! Supervised ACP sessions. Typed SDK requests travel over leased stdio.
 pub mod accounts;
+pub mod checkpoint;
 pub mod delegate;
 pub mod relay;
+pub mod sense;
 pub mod servers;
 mod vendor;
 use agent_client_protocol::{
@@ -45,6 +47,18 @@ fn job(
     watch: Watch,
     idle: u64,
 ) -> Result<(Job, Option<Relay>)> {
+    prepare(cfg, h, args, purpose, Some(watch), idle, None)
+}
+/// `dir` is the folder that the agent starts in, if not the current one.
+fn prepare(
+    cfg: &Config,
+    h: &Harness,
+    args: Vec<String>,
+    purpose: Purpose,
+    watch: Option<Watch>,
+    idle: u64,
+    dir: Option<&Path>,
+) -> Result<(Job, Option<Relay>)> {
     ensure!(!args.is_empty(), "empty harness command");
     let account = cfg.account(h, &cfg.choice)?;
     let start = vendor::start(cfg, h, &account, args, purpose)?;
@@ -55,6 +69,10 @@ fn job(
         &h.name,
         MemoryBudget::with_hard_limit(cfg.harness_mb, idle),
     )?;
+    if let Some(dir) = dir {
+        job.command.current_dir(dir);
+        (job.workdir, job.project) = (dir.into(), dir.into());
+    }
     let mut inner = cfg.clone();
     // The tools of the hub must not be a way around the limits of the agent.
     if !cfg.unconfined && cfg.sandbox.is_none() {
@@ -64,21 +82,24 @@ fn job(
     inner.account = Some((account.mode, account.profile.clone()));
     // A guest has no access to sockets of the host.
     let relay = match cfg.sandbox {
-        None => Some(Relay::open(&inner)?),
-        Some(_) => None,
+        // A checkpoint only writes text.
+        None if purpose != Purpose::Checkpoint => Some(Relay::open(&inner)?),
+        _ => None,
     };
     let launch = Launch {
         harness: h,
         account: &account,
         relay: relay.as_ref().map(|r| r.address.as_str()),
     };
-    accounts::warn(
-        cfg,
-        h,
-        account.mode,
-        preset::keychain(cfg, &launch),
-        &job.workdir,
-    );
+    if !cfg.quiet {
+        accounts::warn(
+            cfg,
+            h,
+            account.mode,
+            preset::keychain(cfg, &launch),
+            &job.workdir,
+        );
+    }
     if let Some(kind) = h.kind
         && purpose == Purpose::Direct
         && !cfg.unconfined
@@ -100,8 +121,13 @@ fn job(
             job.command.env("TRACEPARENT", trace);
         }
     }
-    watch.root(job.workdir.clone());
-    job.watch = Some(watch);
+    match watch {
+        Some(watch) => {
+            watch.root(job.workdir.clone());
+            job.watch = Some(watch);
+        }
+        None => job.quiet = true,
+    }
     Ok((job, relay))
 }
 struct Agent {
@@ -178,7 +204,7 @@ impl Agent {
     }
     /// Why the agent stopped answering.
     async fn ended(&mut self) -> anyhow::Error {
-        match timeout(Duration::from_secs(2), self.lease.wait()).await {
+        match timeout(Duration::from_secs(5), self.lease.wait()).await {
             Ok(Ok(ended)) => anyhow::anyhow!("{ended}"),
             Ok(Err(error)) => error,
             Err(_) => anyhow::anyhow!("the agent closed its output"),
@@ -482,11 +508,34 @@ pub async fn launch(
     let watch = Watch::new(cfg.home.clone(), h.name.clone(), "raw terminal".into(), tx)?;
     // Someone may be reading the screen, so there is no idle limit.
     let (job, _relay) = job(cfg, h, all, Purpose::Direct, watch, 0)?;
-    if terminal {
-        on_terminal(cfg, job).await
-    } else {
-        on_pipes(cfg, job).await
+    if !terminal {
+        return on_pipes(cfg, job).await;
     }
+    let news = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let tell = news.clone();
+    let watched = sense::Watched {
+        cfg: cfg.clone(),
+        harness: h.clone(),
+        workdir: job.workdir.clone(),
+        since: hub_schema::now(),
+        meter: job.meter.clone(),
+    };
+    let watcher = sense::watch(watched, move |sensed| {
+        if let sense::Sensed::Stopped(Some(path)) = sensed {
+            *tell.lock().unwrap() = Some(path);
+        }
+    });
+    let ended = on_terminal(cfg, job).await;
+    watcher.abort();
+    // The screen belonged to the agent until now.
+    if let Some(path) = news.lock().unwrap().take() {
+        hub_schema::notice(&format!(
+            "{} reached its limit. The handoff is in {}\n`ah handoff --to HARNESS` continues the work elsewhere",
+            h.name,
+            path.display()
+        ));
+    }
+    ended
 }
 /// An agent on a terminal that somebody else draws.
 pub struct Attached {

@@ -556,6 +556,47 @@ fn codex_item(item: &Value) -> Option<Signal> {
     }
 }
 
+/// Whether the screen of an agent shows that it stopped at a limit. A log says so for
+/// certain, so this only has to be right for the messages of the harnesses themselves.
+pub fn limit_on_screen(screen: &str) -> bool {
+    let starts = [
+        "you've",
+        "you’ve",
+        "you have",
+        "your ",
+        "usage limit",
+        "rate limit",
+        "claude usage limit",
+        "5-hour limit",
+        "weekly limit",
+        "error",
+        "api error",
+        "stream error",
+        "429",
+        "http 429",
+        "too many requests",
+        "quota",
+        "resource_exhausted",
+        "resource exhausted",
+    ];
+    let marks = |c: char| !c.is_alphanumeric();
+    screen.lines().any(|line| {
+        let line = line.trim_start_matches(marks).trim_end().to_lowercase();
+        let all = |words: &[&str]| words.iter().all(|w| line.contains(w));
+        line.len() <= 240
+            && starts.iter().any(|s| line.starts_with(s))
+            && (all(&["hit your", "limit"])
+                || all(&["reached your", "limit"])
+                || all(&["limit reached"])
+                || all(&["limit exceeded"])
+                || all(&["usage limit", "reached"])
+                || all(&["429", "too many requests"])
+                || all(&["429", "rate"])
+                || all(&["exhausted", "quota"])
+                || all(&["quota exceeded"])
+                || line.starts_with("resource_exhausted"))
+    })
+}
 /// Whether the text of an error says that a limit of the account is reached.
 pub fn is_limit(s: &str) -> bool {
     let s = head(s, 4000).to_lowercase();
@@ -680,6 +721,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn limits_on_a_screen() {
+        for text in [
+            "  ⎿  You've hit your 5-hour limit · resets 8:40pm (Asia/Calcutta)",
+            "■ You've hit your usage limit. Upgrade to Pro or try again at 3:40 PM.",
+            "Claude usage limit reached. Your limit will reset at 5pm",
+            "│ API Error: 429 Too Many Requests",
+            "✗ RESOURCE_EXHAUSTED: You have exhausted your quota",
+            "stream error: rate limit reached for gpt-6",
+        ] {
+            assert!(limit_on_screen(&format!("work\n{text}\n> ")), "{text}");
+        }
+        for text in [
+            "The proxy returns 429 Too Many Requests when a client is too fast",
+            "+    assert!(limit_reached(&a));",
+            "I added a test for the rate limit reached case",
+            "You have 3 files with a limit",
+            "Rate limits are read from the log",
+        ] {
+            assert!(!limit_on_screen(text), "{text}");
+        }
+    }
     #[test]
     fn claude_rows() {
         let user = |content: Value, more: Value| {

@@ -256,6 +256,14 @@ pub fn relay(
     Box::pin(async move {
         match call.service {
             Service::Mcp => session(cfg, call.cwd, stream.into_split()).await,
+            Service::Status => {
+                let mut bytes = vec![];
+                stream.take(1 << 20).read_to_end(&mut bytes).await?;
+                tokio::task::spawn_blocking(move || {
+                    hub_acp::sense::status(&cfg, &serde_json::from_slice(&bytes)?)
+                })
+                .await?
+            }
             Service::Hook {
                 event,
                 gemini,

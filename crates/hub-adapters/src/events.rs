@@ -66,6 +66,10 @@ pub fn time(kind: HarnessKind, v: &Value) -> Option<i64> {
     let v = &v["timestamp"];
     v.as_i64().or_else(|| rfc3339(v.as_str()?))
 }
+/// Seconds since 1970 of a time such as 2026-12-29T05:29:24Z.
+pub fn seconds(s: &str) -> Option<i64> {
+    rfc3339(s).map(|ms| ms / 1000)
+}
 fn rfc3339(s: &str) -> Option<i64> {
     let part = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
     let (y, m, d) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);

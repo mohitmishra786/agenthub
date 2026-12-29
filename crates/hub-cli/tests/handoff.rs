@@ -133,3 +133,110 @@ fn a_goal_alone_makes_a_capsule() -> Result<()> {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no session of this project"));
     Ok(())
 }
+
+/// Reads the digest like a small model, and answers in the format of its harness.
+fn model(h: &Home, name: &str, format: &str) -> Result<()> {
+    let script = r####"
+input=$(cat)
+case "$input" in *"GOAL: Make the parser faster"*"FAILED AND NEVER"*) seen=whole;; *) seen=nothing;; esac
+case "$input" in *sk-ant*) seen=secret;; esac
+text="## State\\nRead by $(basename "$0"), $seen, marker ${AGENTHUB_CHECKPOINT:-none}, relay ${AGENTHUB_RELAY:-none}, files $(ls | wc -l | tr -d ' ').\\n\\n## Decisions\\nThe table lookup stays, options $(echo "$@" | tr -d '\"\n')"
+printf 'FORMAT\n' "$text"
+"####;
+    h.tool(name, &script.replace("FORMAT", format))
+}
+const CLAUDE: &str = r#"{"type":"result","is_error":false,"result":"%s"}"#;
+
+#[test]
+fn every_harness_can_summarize_its_sessions() -> Result<()> {
+    let h = Home::new()?;
+    h.config("[handoff]\ngit_ms = 10000\n")?;
+    session(&h)?;
+    model(&h, "claude", CLAUDE)?;
+    model(
+        &h,
+        "codex",
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}"#,
+    )?;
+    model(&h, "opencode", r#"{"type":"text","part":{"text":"%s"}}"#)?;
+    model(&h, "agy", r#"{"status":"SUCCESS","response":"%s"}"#)?;
+    let store = h.state()?;
+    for (origin, program, model, options) in [
+        (
+            "claude",
+            "claude",
+            "claude-haiku-5-5",
+            "--safe-mode --tools  --strict-mcp-config --no-session-persistence",
+        ),
+        (
+            "codex",
+            "codex",
+            "gpt-6-luna",
+            "exec --ephemeral --ignore-user-config",
+        ),
+        (
+            "opencode",
+            "opencode",
+            "opencode/deepseek-v4.1-flash-free",
+            "run --standalone --archived",
+        ),
+        (
+            "gemini",
+            "agy",
+            "gemini-helium-low",
+            "--no-server --mode plan",
+        ),
+    ] {
+        // The same work, as if this harness had done it.
+        store.db.execute_batch(&format!(
+            "DELETE FROM summaries; UPDATE signal_sessions SET origin='{origin}'"
+        ))?;
+        let out = h.ah(&["handoff", "--stdout", "--summarize"]).output()?;
+        let (text, said) = common::text(&out);
+        assert!(said.contains(&format!("{model} read about")), "{said}");
+        for part in [
+            format!("(by {model})"),
+            format!("Read by {program}, whole, marker 1, relay none, files 0."),
+            options.into(),
+            "`cargo test speed` failed".into(),
+        ] {
+            assert!(text.contains(&part), "{origin}: {part}\n{text}");
+        }
+        let out = h.ah(&["handoff", "--stdout", "--summarize"]).output()?;
+        assert!(common::text(&out).1.contains("still up to date"));
+    }
+    Ok(())
+}
+#[test]
+fn a_model_that_fails_changes_nothing() -> Result<()> {
+    let h = Home::new()?;
+    let config = "[handoff]\ngit_ms = 10000\ntimeout_secs = 5\n";
+    h.config(config)?;
+    session(&h)?;
+    let plain = run(&mut h.ah(&["handoff", "--stdout"]))?;
+    let summarize = |why: &str| -> Result<()> {
+        let start = std::time::Instant::now();
+        let out = h.ah(&["handoff", "--stdout", "--summarize"]).output()?;
+        let (text, said) = common::text(&out);
+        assert!(out.status.success() && said.contains(why), "{said}");
+        assert_eq!(text, plain.trim());
+        assert!(start.elapsed().as_secs() < 15);
+        Ok(())
+    };
+    h.tool("claude", "exec sleep 60")?;
+    summarize("claude-haiku-5-5 did not answer within 5 s. The handoff is complete")?;
+    h.tool("claude", "echo no; exit 3")?;
+    summarize("claude-haiku-5-5 wrote no summary")?;
+    // Another program can do it, too.
+    h.config(&format!(
+        "{config}[handoff.summarizer.claude]\ncommand = [\"/bin/sh\", \"-c\", \"exit 4\"]\n"
+    ))?;
+    summarize("/bin/sh wrote no summary")?;
+    h.config(config)?;
+    h.tool("claude", r#"cat >/dev/null; echo '{"type":"result","is_error":true,"result":"You have hit your 5-hour limit"}'; exit 1"#)?;
+    summarize("hit your 5-hour limit")?;
+    // Nobody asks a model that has nothing left, also if it would answer.
+    model(&h, "claude", CLAUDE)?;
+    summarize("no model was asked")?;
+    Ok(())
+}

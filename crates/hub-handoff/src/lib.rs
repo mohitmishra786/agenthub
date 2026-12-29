@@ -1,9 +1,11 @@
 //! Handoffs between agents. A packet is compiled from the log of a session, the store
 //! and Git, for any reader, and also when the agent itself cannot answer any more.
 mod deliver;
+pub mod digest;
 mod ends;
 mod packet;
 pub use deliver::{Saved, copy, place, save_file, whole};
+pub use hub_ingest::CHECKPOINTS;
 pub use packet::{PLACE, Packet, Request, compile};
 
 use anyhow::{Context, Result, ensure};
@@ -111,12 +113,52 @@ pub fn find(db: &Store, root: &Path, choice: Choice) -> Result<Option<Session>> 
         (found, _) => Ok(found),
     }
 }
+/// Reads what a session wrote since the last pass over all logs. Returns whether it had
+/// to be read from the archive first.
+pub fn refresh(db: &Store, s: &Session) -> Result<bool> {
+    hub_ingest::tail::catch_up(db, s, Duration::from_millis(15))
+}
+/// Saves the handoff of a session that has reached a limit, once for each time. This
+/// needs no model, so it also works when the account has nothing left.
+pub fn shadow(
+    db: &Store,
+    cfg: &Config,
+    session: Option<Session>,
+    root: &Path,
+    at: i64,
+) -> Result<Option<Saved>> {
+    // The log knows the moment better than the screen.
+    let known = session.as_ref().and_then(|s| s.limited);
+    let at = known.filter(|t| (t - at).abs() < 600_000).unwrap_or(at);
+    let goal = session
+        .is_none()
+        .then_some("Continue the work of an agent that reached its limit here");
+    let mut request = Request {
+        session,
+        goal,
+        root: root.into(),
+        only_root: false,
+    };
+    let (packet, _) = current(db, cfg, &mut request)?;
+    deliver::save_at(cfg, &packet, Some(at))
+}
+/// Does this for all sessions that stopped within the last minutes, also for those that
+/// were not started by `ah`.
+pub fn shadows(cfg: &Config) -> Result<()> {
+    let db = Store::open(&cfg.home)?;
+    for s in db.limited_since(hub_store::millis() - 600_000)? {
+        let (at, root) = (s.limited.unwrap_or_default(), s.cwd.clone());
+        let root = root.map_or_else(|| cfg.home.clone(), Into::into);
+        shadow(&db, cfg, Some(s), &root, at)?;
+    }
+    Ok(())
+}
 /// The packet of a session with its very latest turns. Also tells whether the session
 /// had to be read from the archive first, which takes longer.
 pub fn current(db: &Store, cfg: &Config, r: &mut Request) -> Result<(Packet, bool)> {
     let mut slow = false;
     if let Some(s) = &r.session {
-        slow = hub_ingest::tail::catch_up(db, s, Duration::from_millis(15))?;
+        slow = refresh(db, s)?;
         r.session = db.session(&s.id)?.or(r.session.take());
     }
     Ok((compile(db, cfg, r)?, slow))

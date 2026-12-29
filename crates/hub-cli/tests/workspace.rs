@@ -234,6 +234,8 @@ impl Processes for Home {
 
 /// Answers lines and shows its size.
 const AGENT: &str = r#"
+# Claude gets settings for its status line.
+[ "$1" = --settings ] && shift 2
 name=$(basename "$0")
 size() { set -- $(stty size); echo "$name is $2x$1"; }
 trap size WINCH
@@ -359,7 +361,7 @@ fn the_action_bar_exports_a_handoff() -> Result<()> {
     t.see("claude on agenthub");
     t.press("\x1ch");
     t.see("[c] copy  [f] save file");
-    t.see("[t] send to pane  [p] preview  [Esc] cancel");
+    t.see("[s] summarize  [t] send to pane  [p] preview  [Esc] cancel");
     t.press("p");
     t.see("# Handoff:");
     t.see("Continue the work that claude did here");
@@ -381,6 +383,109 @@ fn the_action_bar_exports_a_handoff() -> Result<()> {
     // The agent has the keys again.
     t.press("four\r");
     t.see("claude got four");
+    t.press("\x1cq");
+    t.ended(&h);
+    Ok(())
+}
+#[test]
+fn a_limit_shows_the_way_to_a_handoff() -> Result<()> {
+    let h = home()?;
+    // Claude tells its status line how much is used, as the settings on its command line say.
+    h.tool("claude", r#"
+while [ $# -gt 0 ]; do [ "$1" = --settings ] && settings=$2; shift; done
+command=$(printf '%s' "$settings" | sed 's/.*"command":"//; s/","type.*//; s/"}}$//')
+reset=$(($(date +%s) + 3600))
+line=$(printf '{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":86,"resets_at":%s}}}' $reset | sh -c "$command")
+echo "claude shows <$line>"
+while read -r line; do echo "claude got $line"; done"#)?;
+    h.tool(
+        "codex",
+        r#"
+echo ready
+read -r line
+printf '\033[31m\342\226\240 You'"'"'ve hit your 5-hour limit. Try again at 8:40 PM.\033[0m\r\n'
+while read -r line; do echo "codex got $line"; done"#,
+    )?;
+    let mut t = Terminal::new(h.ah(&[]))?;
+    t.see("Choose an agent below");
+    t.press("claude\r");
+    t.see("claude shows <5h 86%>");
+    t.wait("the badge", |t| t.bar().contains("5h 86%"));
+    t.command("codex");
+    t.see("ready");
+    t.press("go\r");
+    t.see("[codex rate-limited] Press Ctrl+\\ h to export handoff");
+    // The handoff exists before anybody asks for it.
+    let saved = |h: &Home| {
+        let projects = std::fs::read_dir(h.path.join("state/handoffs")).ok()?;
+        let files = projects
+            .flatten()
+            .flat_map(|p| std::fs::read_dir(p.path()).ok())
+            .flatten();
+        let mut files = files.flatten().map(|e| e.path());
+        files.find(|p| !p.ends_with("INDEX.md"))
+    };
+    t.wait("the file", |_| saved(&h).is_some());
+    let text = std::fs::read_to_string(saved(&h).unwrap())?;
+    assert!(
+        text.contains("Continue the work of an agent that reached its limit"),
+        "{text}"
+    );
+    // The agent and its terminal go on as before.
+    t.press("still here\r");
+    t.see("codex got still here");
+    t.press("\x1ch");
+    t.see("[c] copy  [f] save file  [s] summarize  [t] send to pane");
+    t.press("\x1b");
+    t.wait("the badge of the limit", |t| {
+        t.bar().contains("codex") && t.bar().contains("limited")
+    });
+    t.press("\x1cq");
+    t.ended(&h);
+    Ok(())
+}
+#[test]
+fn a_step_of_the_limit_updates_the_summary() -> Result<()> {
+    let h = home()?;
+    h.config("[handoff]\ncheckpoints = true\n")?;
+    std::fs::create_dir_all(h.path.join(".claude/projects"))?;
+    h.tool("claude", r####"
+if [ -n "$AGENTHUB_CHECKPOINT" ]; then
+    grep -q 'USER: request 3' || exit 7
+    echo '{"type":"result","is_error":false,"result":"## State\\nThe parser works, and the tests of the nested tables are still missing. They come next."}'
+    exit
+fi
+while [ $# -gt 0 ]; do [ "$1" = --settings ] && settings=$2; shift; done
+command=$(printf '%s' "$settings" | sed 's/.*"command":"//; s/","type.*//; s/"}}$//')
+mkdir -p "$HOME/.claude/projects/work"
+now() { date -u +%Y-%m-%dT%H:%M:%S.000Z; }
+for n in 1 2 3; do
+    printf '{"type":"user","uuid":"u%s","sessionId":"11112222-aaaa-4bbb-8ccc-123456789012","cwd":"%s","timestamp":"%s","message":{"role":"user","content":"request %s of the user"}}\n' $n "$PWD" $(now) $n
+    printf '{"type":"assistant","uuid":"a%s","sessionId":"11112222-aaaa-4bbb-8ccc-123456789012","cwd":"%s","timestamp":"%s","message":{"role":"assistant","content":[{"type":"text","text":"answer %s"}]}}\n' $n "$PWD" $(now) $n
+done > "$HOME/.claude/projects/work/11112222-aaaa-4bbb-8ccc-123456789012.jsonl"
+reset=$(($(date +%s) + 3600))
+echo ready
+while read -r used; do
+    printf '{"session_id":"11112222-aaaa-4bbb-8ccc-123456789012","rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s}}}' $used $reset | sh -c "$command"
+done"####)?;
+    let mut t = Terminal::new(h.ah(&[]))?;
+    t.see("Choose an agent below");
+    t.press("claude\r");
+    t.see("ready");
+    t.press("35\r");
+    t.wait("the first reading", |t| t.bar().contains("5h 35%"));
+    t.press("44\r");
+    t.see("claude-haiku-5-5 updated the summary of claude");
+    let id = "11112222-aaaa-4bbb-8ccc-123456789012";
+    let s = h.state()?.summary(id)?.expect("a summary");
+    assert_eq!((s.step, s.body.contains("nested tables")), (Some(40), true));
+    // Nothing new happened before the next step, so nothing is spent.
+    t.press("61\r");
+    t.wait("the next reading", |t| t.bar().contains("5h 61%"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(h.state()?.summary(id)?.unwrap().ts, s.ts);
+    // The summary is no session of the user.
+    assert_eq!(h.state()?.latest_sessions(None, None, 9)?.len(), 1);
     t.press("\x1cq");
     t.ended(&h);
     Ok(())

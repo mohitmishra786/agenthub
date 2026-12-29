@@ -272,3 +272,120 @@ fn sessions_are_found_by_name_harness_and_project() -> Result<()> {
     assert!(clock(now() * 1000).starts_with("20"));
     Ok(())
 }
+
+#[test]
+fn a_digest_has_a_fixed_size() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.say(Kind::Prompt, "Write a parser for the config format")?;
+    f.run(
+        "cargo test nested",
+        Some("error: nested tables are not supported"),
+    )?;
+    let small = digest::digest(&f.db, &f.cfg, &f.db.session("session-one")?.unwrap())?;
+    assert!(small.tokens < 1200 && small.cut == 0, "{}", small.tokens);
+    for n in 0..90 {
+        f.say(
+            Kind::Prompt,
+            &format!("Request {n}, token={SECRET}: {}", "words ".repeat(300)),
+        )?;
+        f.run(&format!("cargo build part{n}"), None)?;
+        f.say(
+            Kind::Reply,
+            &format!("Conclusion {n}: {}", "details ".repeat(200)),
+        )?;
+    }
+    f.say(Kind::Prompt, "Finish the last part")?;
+    let d = digest::digest(&f.db, &f.cfg, &f.db.session("session-one")?.unwrap())?;
+    assert!((15_000..=25_000).contains(&d.tokens), "{}", d.tokens);
+    for part in [
+        "GOAL: Write a parser",
+        "USER: Request 0,",
+        "USER: Finish the last part",
+        "AGENT: Conclusion 89",
+        "FAILED AND NEVER WORKED LATER:\n- cargo test nested",
+        "entries left out]",
+        "## Did not work",
+    ] {
+        assert!(d.text.contains(part), "{part}");
+    }
+    assert!(d.cut > 60 && !d.text.contains("ghp_"));
+    // Nothing gets past the limit, whatever the settings are.
+    f.cfg.handoff.digest_max_tokens = 5000;
+    let d = digest::digest(&f.db, &f.cfg, &f.db.session("session-one")?.unwrap())?;
+    assert!(d.tokens <= 5100, "{}", d.tokens);
+    Ok(())
+}
+#[test]
+fn what_happened_after_a_summary_is_added() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.say(Kind::Prompt, "Write a parser for the config format")?;
+    f.say(Kind::Prompt, "Use a hand-written lexer")?;
+    f.say(
+        Kind::Reply,
+        "The old conclusion is long enough to be shown. "
+            .repeat(5)
+            .as_str(),
+    )?;
+    let upto = f.ts;
+    f.db.summarize(&hub_store::Summary {
+        session: "session-one".into(),
+        ts: upto,
+        upto,
+        model: "small-model".into(),
+        body: "## State\nThe lexer works.\n\n## Decisions\nNo generator, because of speed.".into(),
+        ..Default::default()
+    })?;
+    f.say(Kind::Prompt, "Now support nested tables")?;
+    f.run(
+        "cargo test nested",
+        Some("error: nested tables are not supported"),
+    )?;
+    fs::write(f.root.join("src/lib.rs"), "fn nested() {}\n")?;
+    let t = f.packet()?.text;
+    for part in [
+        "(by small-model)",
+        "No generator, because of speed.",
+        "First request: Write a parser",
+        "**Latest request**, turn 3: Now support nested",
+        "`cargo test nested` failed in turn 3",
+        "+fn nested() {}",
+    ] {
+        assert!(t.contains(part), "{part}\n{t}");
+    }
+    // The summary stands for these.
+    assert!(
+        !t.contains("hand-written") && !t.contains("old conclusion"),
+        "{t}"
+    );
+    // The next digest goes on from there.
+    let d = digest::digest(&f.db, &f.cfg, &f.db.session("session-one")?.unwrap())?;
+    assert!(d.text.contains("which you replace") && d.text.contains("nested tables"));
+    assert!(!d.text.contains("old conclusion"));
+    Ok(())
+}
+#[test]
+fn a_limit_saves_one_handoff() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.say(Kind::Prompt, "Write a parser for the config format")?;
+    f.ts = millis() - 5000;
+    f.say(Kind::Limit, "You've hit your 5-hour limit")?;
+    let seen = Seen {
+        first: f.ts,
+        last: f.ts,
+        limited: Some(f.ts),
+        ..Default::default()
+    };
+    f.db.seen("session-one", "claude", &seen, None)?;
+    shadows(&f.cfg)?;
+    shadows(&f.cfg)?;
+    let session = f.db.session("session-one")?;
+    assert!(shadow(&f.db, &f.cfg, session, &f.root, millis())?.is_none());
+    let files: Vec<_> = fs::read_dir(place(&f.cfg, &hub_trace::project(&f.root)))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !p.ends_with("INDEX.md"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(deliver::read(&files[0]).contains("The agent stopped at"));
+    Ok(())
+}

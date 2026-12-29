@@ -136,6 +136,8 @@ pub struct Job {
     pub budget: MemoryBudget,
     pub label: String,
     pub watch: Option<Watch>,
+    /// Keeps error messages from the terminal, also without `watch`.
+    pub quiet: bool,
     /// Shows what the watchdog measures.
     pub meter: Arc<Meter>,
     pub(crate) resources: crate::isolation::Resources,
@@ -156,6 +158,7 @@ impl Job {
             budget,
             label: label.into(),
             watch: None,
+            quiet: false,
             meter: Default::default(),
             resources: Default::default(),
             skills: vec![],
@@ -206,7 +209,7 @@ impl Job {
         let mut group = match streams {
             Streams::Pipes => {
                 helper.stdin(Stdio::piped()).stdout(Stdio::piped());
-                if self.watch.is_some() {
+                if self.watch.is_some() || self.quiet {
                     helper.stderr(Stdio::piped());
                 }
                 Group::spawn_as(self.id, &mut helper, DEFAULT_GRACE)?
@@ -510,6 +513,9 @@ pub(crate) fn slot(cfg: &Config) -> Result<std::fs::File> {
 }
 /// Says so when the machine is short of memory before another agent starts.
 pub(crate) fn warn_about_memory(cfg: &Config) {
+    if cfg.quiet {
+        return;
+    }
     if let Ok(level @ (PressureLevel::Warning | PressureLevel::Critical)) =
         Sensors::default().pressure()
     {

@@ -34,6 +34,11 @@ mod usage;
 pub const fn otlp_address(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
 }
+/// Start of the name of folders where a model only summarizes another session. What
+/// happens there is no work of the user.
+pub const CHECKPOINTS: &str = "ah-checkpoint-";
+/// Runs after each pass over the logs. Handoffs are in a crate that depends on this one.
+pub static AFTER: std::sync::OnceLock<fn(&Config) -> Result<()>> = std::sync::OnceLock::new();
 /// Time for each harness before the next one gets its turn.
 const SLICE: Duration = Duration::from_secs(1);
 struct Batch {
@@ -188,7 +193,13 @@ pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
         while !stopped.load(Ordering::Acquire) {
             let (c, s) = (cfg.clone(), stopped.clone());
             let caught_up = match tokio::task::spawn_blocking(move || {
-                tail::pass(&c, dry, Some(SLICE), Some(&s))
+                let done = tail::pass(&c, dry, Some(SLICE), Some(&s));
+                if let Some(after) = AFTER.get().filter(|_| !dry)
+                    && let Err(e) = after(&c)
+                {
+                    eprintln!("handoff of a stopped session failed: {e:#}");
+                }
+                done
             })
             .await
             {

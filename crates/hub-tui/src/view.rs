@@ -261,6 +261,33 @@ fn size(mb: u64) -> String {
         _ => format!("{:.1} GB", mb as f64 / 1024.0),
     }
 }
+/// What an agent has used up. Little space is left for what is not urgent.
+fn left_over(a: &Agent, level: u8) -> Vec<(String, Color)> {
+    let mut all = vec![];
+    if !a.alive() {
+        return all;
+    }
+    if a.stopped || a.reading.limited {
+        return vec![(" limited".into(), BAD)];
+    }
+    let color = |used: f64| match used {
+        90.0.. => BAD,
+        80.0.. => WARN,
+        _ => Color::Indexed(245),
+    };
+    let limits = a.reading.limits.unwrap_or_default();
+    for (name, used, always) in [
+        ("5h", limits.five, true),
+        ("week", limits.week, false),
+        ("context", a.reading.context, false),
+    ] {
+        let Some(used) = used else { continue };
+        if used >= 80.0 && level < 5 || always && level < 2 {
+            all.push((format!(" {name} {used:.0}%"), color(used)));
+        }
+    }
+    all
+}
 /// The tabs and the rest of the status bar. A higher level is shorter.
 fn pieces(app: &App, level: u8) -> (Vec<Piece>, Vec<Piece>) {
     let piece = |text: String, style| Piece {
@@ -292,6 +319,9 @@ fn pieces(app: &App, level: u8) -> (Vec<Piece>, Vec<Piece>) {
                 AuthMode::Api => " api",
             };
             add(badge.into(), base.remove_modifier(Modifier::BOLD));
+        }
+        for (text, color) in left_over(a, level) {
+            add(text, base.fg(color).remove_modifier(Modifier::BOLD));
         }
         let (word, mark, color) = match &a.phase {
             Phase::Starting => ("starting", "…", LINES),
@@ -434,6 +464,7 @@ fn export(app: &App, b: &mut Buffer, y: u16, id: u32) {
     for (key, about) in [
         ("c", "copy"),
         ("f", "save file"),
+        ("s", "summarize"),
         ("t", "send to pane"),
         ("p", "preview"),
         ("Esc", "cancel"),

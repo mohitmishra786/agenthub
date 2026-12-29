@@ -10,7 +10,12 @@ mod view;
 use anyhow::{Context, Result};
 use command::{Command, Line};
 use engine::{Asked, Engine, Outer};
-use hub_acp::{Attached, terminal_size};
+use hub_acp::{
+    Attached,
+    checkpoint::{self, Done, Why},
+    sense::{self, Reading, Sensed, Watched},
+    terminal_size,
+};
 use hub_capsule::lease::{Ended, Meter};
 use hub_schema::{AuthMode, Config, Harness, HarnessKind};
 use input::{Input, Key, Mouse, Scanner};
@@ -66,6 +71,10 @@ const FRAME: Duration = Duration::from_millis(8);
 /// How long the rest of an escape sequence may take.
 const SEQUENCE: Duration = Duration::from_millis(25);
 const NOTICE: Duration = Duration::from_secs(6);
+/// How long the workspace says that an agent stopped at a limit. Its tab keeps showing it.
+const RESCUE: Duration = Duration::from_secs(60);
+/// Time between two looks for messages on a screen that changes.
+const SCAN: Duration = Duration::from_secs(1);
 /// Fewest columns of a pane that is split without being asked to.
 const COMFORTABLE: u16 = 50;
 /// A program that ends sooner probably printed something to read.
@@ -141,6 +150,12 @@ struct Agent {
     /// Whether the user or the workspace asked it to end.
     dismissed: bool,
     then: Option<Plan>,
+    /// How much it has left.
+    reading: Reading,
+    /// It stopped at a limit, as its log or its screen says.
+    stopped: bool,
+    /// When to look at its screen again.
+    scan: Option<Instant>,
 }
 impl Agent {
     fn alive(&self) -> bool {
@@ -216,6 +231,8 @@ enum Event {
     Capsule(u32, Result<String>, Then),
     /// A packet of an agent: its text and what became of it.
     Exported(u32, Out, Result<(String, String)>),
+    Sensed(u32, Sensed),
+    Summarized(u32, Result<Done>),
     Notice(String),
 }
 struct Started {
@@ -387,10 +404,13 @@ impl App {
         }
     }
     fn say(&mut self, text: impl Into<String>) {
+        self.say_for(text, NOTICE);
+    }
+    fn say_for(&mut self, text: impl Into<String>, time: Duration) {
         let text = text.into();
         self.notices.push_front(text.clone());
         self.notices.truncate(100);
-        self.notice = Some((text, Instant::now() + NOTICE));
+        self.notice = Some((text, Instant::now() + time));
         self.redraw = true;
     }
 
@@ -401,10 +421,12 @@ impl App {
             .then(|| self.drawn.map_or_else(Instant::now, |t| t + FRAME));
         let notice = self.notice.as_ref().map(|(_, until)| *until);
         let rests = self.agents.iter().filter_map(Agent::working);
+        let scans = self.agents.iter().filter_map(|a| a.scan);
         [frame, notice, self.sequence]
             .into_iter()
             .flatten()
             .chain(rests)
+            .chain(scans)
             .min()
     }
     fn tick(&mut self) {
@@ -418,8 +440,100 @@ impl App {
         if self.notice.as_ref().is_some_and(|(_, until)| *until <= now) {
             self.notice = None;
         }
+        for n in 0..self.agents.len() {
+            let a = &mut self.agents[n];
+            if a.scan.take_if(|t| *t <= now).is_none() || a.stopped || !a.alive() {
+                continue;
+            }
+            let text = a.engine.as_ref().map(Engine::text).unwrap_or_default();
+            if hub_adapters::signals::limit_on_screen(&text) {
+                let id = a.id;
+                self.rescue(id);
+                self.shadow(id);
+            }
+        }
         // Otherwise an agent has just stopped working.
         self.redraw = true;
+    }
+    /// Says that an agent stopped at a limit and how its work goes on.
+    fn rescue(&mut self, id: u32) {
+        let key = self.prefix();
+        let Some(a) = self.agent_mut(id).filter(|a| !a.stopped) else {
+            return;
+        };
+        a.stopped = true;
+        let text = format!("[{} rate-limited] Press {key} h to export handoff", a.name);
+        self.say_for(text, RESCUE);
+    }
+    /// Saves the handoff of an agent whose screen says that it stopped.
+    fn shadow(&self, id: u32) {
+        let Some(a) = self.agent(id) else { return };
+        let work = self.work(id);
+        let (name, events) = (a.name.clone(), self.events.clone());
+        tokio::task::spawn_blocking(move || {
+            let saved = work.map(|w| w.shadow()).transpose();
+            if let Err(e) = saved {
+                let text = format!("the handoff of {name} was not saved: {e:#}");
+                let _ = events.send(Event::Notice(text));
+            }
+        });
+    }
+    fn sensed(&mut self, id: u32, sensed: Sensed) {
+        match sensed {
+            Sensed::Reading(reading) => {
+                if let Some(a) = self.agent_mut(id) {
+                    // A new window of the limit has begun.
+                    a.stopped &= reading.limited || !a.reading.limited;
+                    a.reading = reading;
+                }
+            }
+            Sensed::Stopped(_) => self.rescue(id),
+            Sensed::Summary(model) => {
+                let name = self.agent(id).map_or("", |a| a.name.as_str());
+                let text = format!("{model} updated the summary of {name} for handoffs");
+                self.say(text);
+            }
+        }
+    }
+    /// Has the small model of the same harness summarize the session of an agent now.
+    fn summarize(&mut self, id: u32) {
+        let Some(a) = self.agent(id) else { return };
+        let Some(session) = a.reading.session.clone() else {
+            return self.say(format!(
+                "the log of {} is not read yet. Try again in some seconds",
+                a.name
+            ));
+        };
+        let text = format!("a small model summarizes the session of {}", a.name);
+        let mut cfg = self.host.config().clone();
+        if a.name == hub_schema::auth::ANTIGRAVITY {
+            cfg.harness.clone_from(&a.name);
+        }
+        let events = self.events.clone();
+        self.say_for(text, Duration::from_secs(cfg.handoff.timeout_secs));
+        tokio::spawn(async move {
+            let done = checkpoint::run(&cfg, &session, Why::Asked).await;
+            let _ = events.send(Event::Summarized(id, done));
+        });
+    }
+    fn summarized(&mut self, id: u32, done: Result<Done>) {
+        let text = match done {
+            Ok(Done::Saved(s)) => format!(
+                "{} wrote a summary in {:.1} s. Handoffs contain it now",
+                s.model,
+                s.ms as f64 / 1000.0
+            ),
+            Ok(Done::Unchanged) => "nothing happened since the last summary".into(),
+            Ok(Done::Busy) => "another summary is being written".into(),
+            Ok(Done::Limited) => {
+                "the account has reached its limit, so no model was asked. Handoffs work without a summary".into()
+            }
+            Err(e) => format!("there is no summary: {e:#}. Handoffs work without one"),
+        };
+        self.say(text);
+        if matches!(self.overlay, Overlay::None) && self.work(id).is_some() {
+            self.overlay = Overlay::Export(id);
+        }
     }
     /// A pane or a measurement changed.
     fn wake(&mut self) {
@@ -631,6 +745,9 @@ impl App {
             task: None,
             dismissed: false,
             then: None,
+            reading: Reading::default(),
+            stopped: false,
+            scan: None,
         });
         self.place(id, plan.place);
         let (stop, stopped) = oneshot::channel();
@@ -680,6 +797,8 @@ impl App {
                 Err(e) => self.say(format!("the capsule could not be saved: {e:#}")),
             },
             Event::Exported(id, out, done) => self.exported(id, out, done),
+            Event::Sensed(id, sensed) => self.sensed(id, sensed),
+            Event::Summarized(id, done) => self.summarized(id, done),
             Event::Notice(text) => self.say(text),
         }
     }
@@ -1230,6 +1349,7 @@ impl App {
                 Key::Char('c') => self.export(id, Out::Copy),
                 Key::Char('f') => self.export(id, Out::File),
                 Key::Char('p') => self.export(id, Out::Preview),
+                Key::Char('s') => self.summarize(id),
                 Key::Char('t') => {
                     self.select(id);
                     self.overlay = Overlay::Line(Line::with("handoff "));
@@ -1316,9 +1436,9 @@ impl App {
 
     fn draw(&mut self) -> Result<()> {
         self.redraw = false;
-        for a in &self.agents {
-            if let Some(engine) = &a.engine {
-                engine.changed();
+        for a in &mut self.agents {
+            if a.engine.as_ref().is_some_and(Engine::changed) {
+                a.scan.get_or_insert_with(|| Instant::now() + SCAN);
             }
         }
         let mut screen = std::mem::replace(&mut self.screen, Screen::none());
@@ -1353,6 +1473,19 @@ impl Work {
         };
         let (packet, _) = hub_handoff::current(&db, &self.cfg, &mut request)?;
         Ok((db, packet))
+    }
+    fn shadow(&self) -> Result<()> {
+        let db = hub_store::Store::open(&self.cfg.home)?;
+        let session = match self.kind {
+            Some(k) => hub_handoff::session_in(&db, &self.cfg, k, &self.workdir, self.since)?,
+            None => None,
+        };
+        if let Some(s) = &session {
+            hub_handoff::refresh(&db, s)?;
+        }
+        let session = session.map_or(Ok(None), |s| db.session(&s.id))?;
+        hub_handoff::shadow(&db, &self.cfg, session, &self.workdir, hub_store::millis())?;
+        Ok(())
     }
     /// Returns a text and what to say about it.
     fn export(&self, out: Out) -> Result<(String, String)> {
@@ -1405,6 +1538,11 @@ async fn supervise(
     mut stopped: oneshot::Receiver<()>,
     events: &mpsc::UnboundedSender<Event>,
 ) -> Result<Option<Ended>> {
+    let (cfg, harness, since) = (
+        launch.cfg.clone(),
+        launch.harness.clone(),
+        hub_schema::now(),
+    );
     let start = move || -> Result<Attached> {
         let mut env = vec![
             ("TERM", Some("xterm-256color")),
@@ -1424,6 +1562,17 @@ async fn supervise(
         meter,
         relay: _relay,
     } = attached;
+    let tell = events.clone();
+    let watched = Watched {
+        cfg,
+        harness,
+        workdir: lease.workdir.clone(),
+        since,
+        meter: meter.clone(),
+    };
+    let watcher = sense::watch(watched, move |sensed| {
+        let _ = tell.send(Event::Sensed(id, sensed));
+    });
     let _ = events.send(Event::Started(
         id,
         Box::new(Started {
@@ -1438,6 +1587,7 @@ async fn supervise(
         // Also when the workspace itself is gone.
         _ = &mut stopped => None,
     };
+    watcher.abort();
     lease.stop().await?;
     Ok(ended)
 }

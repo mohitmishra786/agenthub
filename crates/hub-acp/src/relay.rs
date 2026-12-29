@@ -41,6 +41,8 @@ pub enum Service {
         gemini: bool,
         all_projects: bool,
     },
+    /// What Claude Code tells its status line follows until the end of the stream.
+    Status,
 }
 type Answer = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 /// Serves connections. The MCP server is in a crate that depends on this one.

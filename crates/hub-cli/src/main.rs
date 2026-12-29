@@ -6,6 +6,7 @@ mod handoff;
 mod init;
 mod launch;
 mod skills;
+mod statusline;
 mod telemetry;
 mod workspace;
 
@@ -338,6 +339,13 @@ fn relayed(event: &str, format: Format, scope: Scope) -> anyhow::Result<Option<S
     }
 }
 fn hook(event: &str, format: Format, scope: Scope) -> anyhow::Result<()> {
+    if std::env::var_os(hub_acp::checkpoint::VARIABLE).is_some() {
+        // A summary of another session. Nothing in it is worth recording.
+        if format == Format::GeminiJson {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
     let run = || -> anyhow::Result<String> {
         use anyhow::Context;
         let event = hub_hook::canonical(event).context("unknown lifecycle event")?;
@@ -400,7 +408,14 @@ fn main() -> anyhow::Result<ExitCode> {
     ) {
         return hook("SessionStart", format, scope).map(|()| ExitCode::SUCCESS);
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "statusline")
+    {
+        return statusline::run();
+    }
     let _ = hub_acp::relay::SERVER.set(hub_mcp::relay);
+    let _ = hub_ingest::AFTER.set(hub_handoff::shadows);
     let args = std::env::args_os()
         .map(|a| a.into_string())
         .collect::<Result<Vec<_>, _>>()

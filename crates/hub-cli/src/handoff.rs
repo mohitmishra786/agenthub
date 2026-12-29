@@ -37,6 +37,10 @@ pub struct Handoff {
     /// Start an agent that continues from it.
     #[arg(long, value_name = "HARNESS", conflicts_with = "stdout")]
     to: Option<String>,
+    /// Have the small model of the same harness summarize the session first. Without an
+    /// answer, for example at a limit, the packet is complete all the same.
+    #[arg(long)]
+    summarize: bool,
     /// Show the latest sessions, and compile nothing.
     #[arg(long)]
     list: bool,
@@ -62,6 +66,28 @@ fn list(db: &Store) -> Result<()> {
     }
     Ok(())
 }
+/// Only says what happened. The handoff is made in any case.
+fn summarize(cfg: &Config, session: &str) -> Result<()> {
+    use hub_acp::checkpoint::{self, Done, Why};
+    launch::outermost()?;
+    let done = crate::runtime()?.block_on(checkpoint::run(cfg, session, Why::Asked));
+    let text = match done {
+        Ok(Done::Saved(s)) => format!(
+            "{} read about {} tokens and wrote a summary in {:.1} s.",
+            s.model,
+            s.tokens,
+            s.ms as f64 / 1000.0
+        ),
+        Ok(Done::Unchanged) => "The last summary is still up to date.".into(),
+        Ok(Done::Busy) => "Another summary is being written, so this one is without it.".into(),
+        Ok(Done::Limited) => {
+            "The account has reached its limit, so no model was asked. The handoff is complete without it.".into()
+        }
+        Err(e) => format!("No summary: {e:#}. The handoff is complete without it."),
+    };
+    eprintln!("{text}");
+    Ok(())
+}
 pub fn run(plan: Handoff) -> Result<ExitCode> {
     let start = Instant::now();
     let cfg = Config::load()?;
@@ -84,6 +110,9 @@ pub fn run(plan: Handoff) -> Result<ExitCode> {
         session.is_some() || plan.goal.is_some(),
         "there is no session of this project in the store yet. `ah handoff --list` shows the latest ones"
     );
+    if let Some(s) = session.as_ref().filter(|_| plan.summarize) {
+        summarize(&cfg, &s.id)?;
+    }
     let mut request = Request {
         session,
         goal: plan.goal.as_deref(),

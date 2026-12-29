@@ -62,7 +62,17 @@ impl<'a> Recorder<'a> {
     /// Records what a handoff needs from one row, which may be scrubbed already.
     pub fn signals(&mut self, session: &str, row: &Value, blob: Option<&str>) -> Result<()> {
         let time = events::time(self.kind, row).or_else(|| row["ts"].as_i64());
+        let summary = |dir: &PathBuf| {
+            let name = dir.file_name().and_then(|n| n.to_str());
+            name.is_some_and(|n| n.starts_with(crate::CHECKPOINTS))
+        };
+        if self.context.cwd.as_ref().is_some_and(summary) {
+            return Ok(());
+        }
         let found = signals::read(self.kind, row);
+        if !found.is_empty() {
+            self.project(session)?;
+        }
         // Not every row has a time. It is that of the row before.
         self.time = match (time, self.time) {
             (Some(time), _) => time,
@@ -158,6 +168,16 @@ impl<'a> Recorder<'a> {
         }
         Ok(())
     }
+    /// Notes where a session works, as soon as anything happens in it.
+    fn project(&mut self, session: &str) -> Result<()> {
+        if let Some(cwd) = self.context.cwd.clone()
+            && self.projects.insert((session.into(), cwd.clone()))
+        {
+            self.db
+                .session_project(session, self.kind.name(), &hub_trace::repo(&cwd))?;
+        }
+        Ok(())
+    }
     /// Ends a batch: writes what was seen of its sessions.
     pub fn flush(&mut self) -> Result<()> {
         let log = self.log.as_ref().map(|(p, s)| (p.as_str(), s.as_str()));
@@ -168,12 +188,8 @@ impl<'a> Recorder<'a> {
     }
     pub fn events(&mut self, session: &str, time: Option<i64>, events: Vec<Event>) -> Result<()> {
         let (kind, origin) = (self.kind, self.kind.name());
-        if !events.is_empty()
-            && let Some(cwd) = self.context.cwd.clone()
-            && self.projects.insert((session.into(), cwd.clone()))
-        {
-            self.db
-                .session_project(session, origin, &hub_trace::repo(&cwd))?;
+        if !events.is_empty() {
+            self.project(session)?;
         }
         for event in events {
             match event {

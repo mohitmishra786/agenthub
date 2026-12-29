@@ -60,25 +60,33 @@ fn append(path: &Path, title: &str, text: &str) -> Result<()> {
 /// Writes a new file for the packet and notes it in the index of the project. The whole
 /// diff goes next to it if the packet has only a part.
 pub fn save_file(cfg: &Config, p: &Packet) -> Result<Saved> {
-    let dir = place(cfg, &p.project);
-    private_dir(&cfg.home.join("handoffs"))?;
-    private_dir(&dir)?;
-    let t = local(millis());
-    let stamp = format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        t.tm_year + 1900,
-        t.tm_mon + 1,
-        t.tm_mday,
-        t.tm_hour,
-        t.tm_min,
-        t.tm_sec
-    );
+    save_at(cfg, p, None).map(|s| s.expect("a new name is found"))
+}
+/// The name of a file for a moment, without its ending.
+fn name_at(p: &Packet, ms: i64) -> String {
+    let t = local(ms);
     let id: String = p.session.as_ref().map_or("manual".into(), |s| {
         s.id.chars()
             .filter(char::is_ascii_alphanumeric)
             .take(8)
             .collect()
     });
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}_{id}",
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min,
+        t.tm_sec
+    )
+}
+/// Saves the packet of a moment only once, whoever comes first.
+pub(crate) fn save_at(cfg: &Config, p: &Packet, once: Option<i64>) -> Result<Option<Saved>> {
+    let dir = place(cfg, &p.project);
+    private_dir(&cfg.home.join("handoffs"))?;
+    private_dir(&dir)?;
+    let stem = name_at(p, once.unwrap_or_else(millis));
     let mut n = 1;
     let (mut file, path) = loop {
         let more = if n > 1 {
@@ -86,10 +94,16 @@ pub fn save_file(cfg: &Config, p: &Packet) -> Result<Saved> {
         } else {
             String::new()
         };
-        let path = dir.join(format!("{stamp}_{id}{more}.md"));
+        let path = dir.join(format!("{stem}{more}.md"));
         match create(&path) {
             Ok(file) => break (file, path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if once.is_some() {
+                    return Ok(None);
+                }
+                ensure!(n < 1000, "too many handoffs at once");
+                n += 1
+            }
             Err(e) => return Err(e).context("cannot write the handoff"),
         }
     };
@@ -103,6 +117,7 @@ pub fn save_file(cfg: &Config, p: &Packet) -> Result<Saved> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let harness = p.session.as_ref().map_or("-", |s| &s.origin);
     let goal: String = p.goal.replace('|', "/").chars().take(100).collect();
+    let (_, id) = stem.split_once('_').unwrap_or_default();
     append(
         &dir.join("INDEX.md"),
         &format!(
@@ -115,7 +130,7 @@ pub fn save_file(cfg: &Config, p: &Packet) -> Result<Saved> {
         let entry = chronicle(p, &name);
         append(&dir.join("CHRONICLE.md"), "# Chronicle\n", &entry)?;
     }
-    Ok(Saved { path, diff })
+    Ok(Some(Saved { path, diff }))
 }
 /// Where the reader finds the whole diff.
 pub fn whole(file: Option<&Path>) -> String {

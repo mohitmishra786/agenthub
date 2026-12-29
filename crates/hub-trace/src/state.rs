@@ -297,7 +297,15 @@ mod tests {
         // Without any time left, the branch is still known.
         let s = state(dir, Duration::ZERO).unwrap();
         assert_eq!(s.branch.as_deref(), Some("topic"));
-        assert_eq!(s.late, ["git status", "git diff HEAD", "git log"]);
+        // An answer that is already there counts, and a slow command is named.
+        let slow = ["-c", "alias.wait=!sleep 2", "wait"].map(str::to_owned);
+        let job = Job::start(dir, "git wait", &slow)?;
+        let begin = Instant::now();
+        assert_eq!(
+            job.finish(begin + Duration::from_millis(50)),
+            Err("git wait")
+        );
+        assert!(begin.elapsed() < Duration::from_secs(1));
         Ok(())
     }
 }

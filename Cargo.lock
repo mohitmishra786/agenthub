@@ -1600,10 +1600,13 @@ version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "hub-adapters",
  "hub-capsule",
+ "hub-handoff",
  "hub-redact",
  "hub-schema",
  "hub-store",
+ "hub-trace",
  "memcage-core",
  "nix",
  "rustix",
@@ -1612,6 +1615,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
 ]
 
@@ -1817,6 +1821,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "hub-acp",
+ "hub-adapters",
  "hub-capsule",
  "hub-handoff",
  "hub-schema",

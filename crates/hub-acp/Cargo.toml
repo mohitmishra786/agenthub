@@ -11,14 +11,18 @@ nix = { version="0.31", features=["term","fs","signal"] }
 rustix = { version = "1", features = ["termios"] }
 tempfile.workspace = true
 uuid = {version="1",features=["v4"]}
+hub-adapters.workspace = true
 hub-capsule.workspace = true
+hub-handoff.workspace = true
 hub-schema.workspace = true
 memcage-core.workspace = true
 hub-store.workspace = true
+hub-trace.workspace = true
 hub-redact.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 agent-client-protocol = "5.10"
 serde.workspace = true
 toml.workspace = true

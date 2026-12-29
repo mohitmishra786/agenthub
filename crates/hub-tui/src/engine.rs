@@ -514,6 +514,20 @@ impl Engine {
     pub fn show(&self, visible: bool) {
         self.shared.visible.store(visible, Relaxed);
     }
+    /// The text on the screen, for messages that are in no log.
+    pub fn text(&self) -> String {
+        let inner = self.shared.lock();
+        let grid = inner.term.grid();
+        let mut out = String::new();
+        for line in 0..grid.screen_lines() as i32 {
+            let row = &grid[alacritty_terminal::index::Line(line)];
+            let start = out.len();
+            out.extend((0..grid.columns()).map(|c| row[alacritty_terminal::index::Column(c)].c));
+            out.truncate(start + out[start..].trim_end().len());
+            out.push('\n');
+        }
+        out
+    }
     /// Until when the agent counts as working.
     pub fn working(&self) -> Option<Instant> {
         let until = self.shared.lock().rhythm.until();

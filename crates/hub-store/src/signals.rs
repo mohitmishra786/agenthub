@@ -119,7 +119,7 @@ fn session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         started: r.get(3)?,
         updated: r.get(4)?,
         context: r.get(5)?,
-        limited: r.get(6)?,
+        limited: r.get::<_, Option<i64>>(6)?.filter(|t| *t > 0),
         log: r.get(7)?,
         source: r.get(8)?,
     })
@@ -184,6 +184,14 @@ impl Store {
                 log.map(|l| l.0),
                 log.map(|l| l.1)
             ])?;
+        Ok(())
+    }
+    /// How full the context window of a known session is, in percent.
+    pub fn context_seen(&self, session: &str, used: Option<f64>) -> Result<()> {
+        self.db.execute(
+            "UPDATE signal_sessions SET context=coalesce(?,context) WHERE session=?",
+            params![used, session],
+        )?;
         Ok(())
     }
     /// Newer numbers replace older ones.
@@ -269,6 +277,14 @@ impl Store {
                  ORDER BY updated DESC LIMIT ?3"
             ))?
             .query_map(params![origin, project, limit as i64], session)?
+            .collect::<Result<_, _>>()?)
+    }
+    /// Sessions that reached a limit after some moment.
+    pub fn limited_since(&self, ts: i64) -> Result<Vec<Session>> {
+        Ok(self
+            .db
+            .prepare_cached(&format!("{SESSION} WHERE updated>=?1 AND limited>=?1"))?
+            .query_map([ts], session)?
             .collect::<Result<_, _>>()?)
     }
     /// Signals of a session in order. `clause` selects them and is never input.

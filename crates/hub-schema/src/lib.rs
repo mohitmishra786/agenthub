@@ -351,6 +351,9 @@ pub struct Config {
     pub read_only: bool,
     /// An agent works without a user who could answer its questions.
     #[serde(skip)]
+    /// Nobody asked for this run, so it says nothing to the user.
+    pub quiet: bool,
+    #[serde(skip)]
     pub unattended: bool,
     /// Network access of the agent on whose behalf this process acts.
     #[serde(skip)]
@@ -412,6 +415,7 @@ impl Default for Config {
             choice: Choice::default(),
             depth: 0,
             read_only: false,
+            quiet: false,
             unattended: false,
             reach: None,
             account: None,

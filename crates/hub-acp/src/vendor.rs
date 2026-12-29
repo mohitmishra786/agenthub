@@ -12,6 +12,8 @@ pub(crate) enum Purpose {
     /// One prompt, answered as JSON.
     Prompt,
     Protocol,
+    /// A small model writes a summary of a session. It has no tools and leaves no trace.
+    Checkpoint,
 }
 /// Options and variables for one start.
 #[derive(Debug, Default)]
@@ -114,11 +116,135 @@ pub(crate) fn prompt(cfg: &Config, h: &Harness) -> Result<Vec<String>> {
     args.extend(more.iter().map(|v| v.to_string()));
     Ok(args)
 }
+/// The small model that summarizes sessions of a harness, from the same provider.
+pub(crate) fn small_model(h: &Harness, args: &[String]) -> Option<&'static str> {
+    Some(match h.kind? {
+        HarnessKind::ClaudeCode => "claude-haiku-5-5",
+        HarnessKind::Codex => "gpt-6-luna",
+        HarnessKind::OpenCode => "opencode/deepseek-v4.1-flash-free",
+        HarnessKind::GeminiCli if args.first().is_some_and(|p| is_agy(p)) => "gemini-helium-low",
+        HarnessKind::GeminiCli => "gemini-3.5-flash-lite",
+    })
+}
+/// A command that answers the text on its standard input, without tools and without a
+/// session that it could be continued from.
+pub(crate) fn checkpoint(cfg: &Config, h: &Harness, model: Option<&str>) -> Result<Vec<String>> {
+    let mut args = program(cfg, h)?;
+    let model = model.or(small_model(h, &args)).context("name a model")?;
+    let more: &[&str] = match h.kind {
+        Some(HarnessKind::ClaudeCode) => &[
+            "-p",
+            "--safe-mode",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+            "--model",
+            model,
+        ],
+        Some(HarnessKind::Codex) => &[
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--json",
+            "--web-search",
+            "disabled",
+            "--no-subagents",
+            "--effort",
+            "low",
+            "-m",
+            model,
+            "-",
+        ],
+        Some(HarnessKind::OpenCode) => &[
+            "run",
+            "--archived",
+            "--title",
+            "agenthub checkpoint",
+            "--format",
+            "json",
+            "-m",
+            model,
+        ],
+        Some(HarnessKind::GeminiCli) if is_agy(&args[0]) => &[
+            "--mode",
+            "plan",
+            "--disable-slash-commands",
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "-p",
+            "Do what the text on standard input says.",
+        ],
+        Some(HarnessKind::GeminiCli) => &[
+            "--output-format",
+            "json",
+            "-m",
+            model,
+            "-p",
+            "Do what the text on standard input says.",
+        ],
+        None => &[],
+    };
+    args.extend(more.iter().map(|v| v.to_string()));
+    Ok(args)
+}
 /// Whether the user's own arguments ask Claude for a single answer.
 fn prints(args: &[String]) -> bool {
     args.iter()
         .take_while(|a| *a != "--")
         .any(|a| matches!(a.as_str(), "-p" | "--print"))
+}
+/// Whether Claude runs with a screen, and the user has not given settings of their own.
+fn shows_status(args: &[String]) -> bool {
+    let commands = [
+        "agents",
+        "auth",
+        "auto-mode",
+        "config",
+        "doctor",
+        "gateway",
+        "install",
+        "mcp",
+        "migrate-installer",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "setup-token",
+        "update",
+        "upgrade",
+    ];
+    !prints(args)
+        && !args.get(1).is_some_and(|a| commands.contains(&a.as_str()))
+        && !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--help" | "-h" | "--version" | "-v" | "--safe-mode" | "--bare"
+            ) || a == "--settings"
+                || a.starts_with("--settings=")
+        })
+}
+/// Settings for this start only. They tell the hub how much of the limits is used, and
+/// show the status line that the user has.
+fn status_line() -> Result<Vec<String>> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let hub = std::env::current_exe()?;
+    let mut command = format!(
+        "{} statusline",
+        quote(hub.to_str().context("non-UTF8 program")?)
+    );
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let project = hub_trace::project(&std::env::current_dir()?);
+    if let Some(own) = home.and_then(|h| crate::sense::own_status_line(&h, &project)) {
+        command.push_str(&format!(" --then {}", quote(&own)));
+    }
+    let settings = json!({"statusLine":{"type":"command","command":command}});
+    Ok(vec!["--settings".into(), settings.to_string()])
 }
 fn quoted(text: &str) -> String {
     // Strings of JSON are strings of TOML as well.
@@ -168,6 +294,9 @@ pub(crate) fn start(
             for dir in &cfg.add_dirs {
                 options.push(format!("--add-dir={}", dir.display()));
             }
+            if purpose == Purpose::Direct && cfg.sandbox.is_none() && shows_status(&args) {
+                options.extend(status_line()?);
+            }
         }
         Some(HarnessKind::Codex) => {
             let mut set = |key: &str, value: String| {
@@ -176,13 +305,15 @@ pub(crate) fn start(
             let hub = std::env::current_exe()?;
             let hub = hub.to_str().context("non-UTF8 program")?;
             // Codex gives servers only the variables that it is told to.
-            set(
-                "mcp_servers.agenthub",
-                format!(
-                    "{{command={},args=[\"mcp\"],env_vars=[\"AGENTHUB_RELAY\"],tool_timeout_sec=900}}",
-                    quoted(hub)
-                ),
-            );
+            if purpose != Purpose::Checkpoint {
+                set(
+                    "mcp_servers.agenthub",
+                    format!(
+                        "{{command={},args=[\"mcp\"],env_vars=[\"AGENTHUB_RELAY\"],tool_timeout_sec=900}}",
+                        quoted(hub)
+                    ),
+                );
+            }
             if confined {
                 // Seatbelt cannot be nested, so the sandbox of the hub replaces its own.
                 set("sandbox_mode", quoted("danger-full-access"));
@@ -228,8 +359,11 @@ pub(crate) fn start(
                     args.insert(at, "--standalone".into());
                 }
             }
+            let mut settings = json!({});
+            if purpose == Purpose::Checkpoint {
+                settings["permission"] = json!({"*": "deny"});
+            }
             if let (true, Some((variable, _))) = (api, &account.key) {
-                let mut settings = json!({});
                 if let Some(model) = &account.model {
                     let (provider, _) = model.split_once('/').context(
                         "the model of an opencode profile needs its provider, as in anthropic/<model>",
@@ -247,6 +381,8 @@ pub(crate) fn start(
                         "an opencode profile with base_url needs a model, as in anthropic/<model>"
                     );
                 }
+            }
+            if settings != json!({}) {
                 start
                     .env
                     .push(("OPENCODE_CONFIG_CONTENT".into(), settings.to_string()));
@@ -388,6 +524,7 @@ mod tests {
         };
         let s = run(&cfg, HarnessKind::ClaudeCode, &account, &["-p", "hi"])?;
         assert_eq!(s.args[..3], ["claude", "--max-budget-usd", "0.5"]);
+        assert!(!s.args.iter().any(|a| a == "--settings"));
         for (h, args) in [
             (HarnessKind::ClaudeCode, &["hi", "--", "-p"][..]),
             (HarnessKind::Codex, &["exec", "hi"]),
