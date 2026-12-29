@@ -151,9 +151,17 @@ supervision. `--sandbox` mounts the selected workspace and caches with
 guest networking denied by default. Failure to run the requested image
 ends the operation. Delegation keeps the same sequential handoff order.
 
+A screenshot without a URL shows the current page. A browser with layout
+captures it directly. A page in DOM mode, or one whose browser was idle and
+ended, is loaded again from its address in Tier 3, and the result is marked
+`re_rendered`. Clicks and typed values are never repeated. A page that has left
+loopback cannot use the reload to reach a loopback address.
+
 `hub doctor` probes process identity, Mach footprint and VM pressure
 read-only. Policy application, clone capability on the selected volume
-and VM boot are checked when used. Startup and `hub gc` sweep verified
+and VM boot are checked when used. The database check reads a running archive
+through a read-only connection with a read-only WAL index, and a private copy if
+the index is missing. Startup and `hub gc` sweep verified
 orphans through memcage. GC also handles abandoned scratch, unlocked build
 caches above 10 GiB and expired archive data. Legacy hub lease entries
 only protect pruning.
@@ -189,6 +197,19 @@ stream, keeps the structure and all numbers, and shortens long strings. Each
 string is redacted before it is cut, and the word at the cut is dropped, so that
 half of a secret cannot pass as ordinary text.
 
+### Session context by project
+
+A card belongs to the project where its session was first seen. The project is
+the repository around the working directory, found by walking up to `.git` or
+`.jj` without starting a process. Linked worktrees and further jj workspaces
+count as their main repository, and a submodule is a project of its own. Outside
+a repository, the project is exactly this folder. Tool and end events write the
+table of contents of the project to `toc/<id>.txt` and that of all projects to
+`toc.txt`. `hub hook SessionStart` reads one of these files and opens no database.
+Cards from before 0.2.0 have no project until their session continues.
+
+### Usage from two sources
+
 OTLP spans carry the tokens that a harness reports about itself. The same usage
 is in its log, so records from the four known harnesses keep them in
 `observed_in` and `observed_out` and only the log counts.
@@ -220,7 +241,7 @@ flowchart LR
     T0["Tier 0: Search<br/>SQLite Cache -> Exa / Parallel<br/>(0 MB local RAM)"]
     T1["Tier 1: Rust Fetch<br/>wreq + Hydration JSON +<br/>dom_smoothie + Markdown<br/>(~10 MB / <150 ms)"]
     T2["Tier 2: Moli DOM/JS<br/>Rust + V8, No Paint<br/>Interactive @e1 refs<br/>(~40-80 MB / ~35 ms)"]
-    T3["Tier 3: Moli --layout<br/>On-Demand Stylo/Taffy/Vello<br/>Flexbox/Grid Screenshots<br/>(~90-140 MB)"]
+    T3["Tier 3: Moli --lazy<br/>On-Demand Stylo/Taffy/Vello<br/>Flexbox/Grid Screenshots<br/>(~90-140 MB)"]
     T4["Tier 4: Ephemeral Chrome<br/>chrome-headless-shell +<br/>chromiumoxide + Seatbelt<br/>(60s idle auto-reap -> 0 MB)"]
 
     T0 -->|URL selected| T1
@@ -280,6 +301,7 @@ agenthub/
 ├── state.db                     # SQLite WAL + FTS5 (packed blobs, spans, traces, capsules, URL cache)
 ├── blobs/                       # BLAKE3 Zstd files: new blobs and those above 256 KiB
 │   └── dicts/                   # Versioned Zstd JSON dictionaries
+├── toc/                         # Session context of each project, toc.txt has all
 └── config.toml                  # 16 GB profile, API key refs (env/Keychain), harness paths
 
 ~/.local/state/memcage/          # MEMCAGE_STATE_DIR
@@ -303,8 +325,8 @@ agenthub/
 | **Code & Undo** | Colocated `jj` + Git + Seatbelt | 0 MB overhead, 100% native | Turso `agentfs` (beta NFS/Git/Rust bugs) |
 | **Untrusted / Linux** | memcage `MsbBackend` | Guest cap + 512 MiB host allowance | Docker Desktop (~752 MB tax), Apple `container` (no free-page reporting) |
 | **Hot Index & Search** | SQLite WAL + FTS5 | <25 MB RSS, 0.07 ms BM25 | DuckDB (single-writer lock breaks multi-process CLI) |
-| **Cold Archive** | BLAKE3 CAS + Zstd (lvl 1–3 + dict) | 510 MB/s write, 1,550 MB/s read | Raw vendor `.jsonl` (30-day Gemini purge, startup RAM leaks) |
+| **Cold Archive** | BLAKE3 CAS + Zstd (lvl 1–3, dict, 256 KiB groups) | 510 MB/s write, 1,550 MB/s read | Raw vendor `.jsonl` (30-day Gemini purge, startup RAM leaks) |
 | **Tier 0 Search** | Exa / Parallel Fast (+ Brave / Linkup) | 0 MB local RAM, $0–$5/mo | SearXNG (Google `SG_SS` challenge broke scraping), Firecrawl (7 Docker containers) |
 | **Tier 1 Fetch** | `wreq` + Hydration JSON + `dom_smoothie` + `html-to-markdown` | ~8–15 MB RSS, 30–150 ms | Crawl4AI (Python + Playwright), Node scrapers |
-| **Tiers 2–3 UI/JS** | `lexmount/moli` (Rust + V8, `--layout`) | ~35 ms start, ~40–140 MB | Lightpanda (no CSS renderer, AGPL, silent click-through), Obscura (layout/cookie bugs), OxiBrowser (`boa_engine` SPA gaps) |
+| **Tiers 2–3 UI/JS** | `lexmount/moli` (Rust + V8, `--mock` and `--lazy`) | ~35 ms start, ~40–140 MB | Lightpanda (no CSS renderer, AGPL, silent click-through), Obscura (layout/cookie bugs), OxiBrowser (`boa_engine` SPA gaps) |
 | **Tier 4 Fallback** | Ephemeral `chrome-headless-shell` (`chromiumoxide`) | 1 shared process, **0 MB** after 60s idle | `@playwright/mcp` (~3,600-tok schema bloat + Node), `safaridriver` (no headless mode) |

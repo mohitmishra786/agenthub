@@ -11,24 +11,26 @@ truth. Follow the phase order and exit gates. Keep Rustls as the portable defaul
   Node browser stack or DuckDB. Keep one active harness. Save its deterministic
   capsule before retiring the lease on switch, idle or yellow memory pressure.
 - Dependencies flow only from agenthub to memcage. Pin all six libraries to
-  Git tag `v0.1.0`. Use the memcage lease store for recovery, never legacy
-  PIDs. Run Seatbelt through the gated single-threaded `hub __launch`
-  helper before Tokio. Keep Mach, policy, cache, clone and VM code upstream.
+  Git tag `v0.1.1`. Use the memcage lease store for recovery, never legacy
+  PIDs. Start every leased command through memcage's `Launcher` and call
+  `dispatch` first in `main`, before Tokio. Keep Mach, policy, cache, clone and VM code upstream.
   Linux has real POSIX leases and no native memory or sandbox enforcement.
-- Keep interactive watchdog TTL zero. Save before retirement on soft limits.
+- Give managed agents the `harness_idle` timer and raw terminals none. Never
+  end an agent in use because of warning pressure. Save before retirement.
   Recover partial capsules on emergency callbacks and final outcomes.
   Keep clones disposable, cache locks alive and guest network access opt-in.
   Never fall back to host execution for a VM request.
 - Check native confinement, physical footprint, VM pressure, crash recovery
   and callbacks in both macOS CI jobs. Keep live VM boot conditional on
   `msb` and `AGENTHUB_TEST_IMAGE`.
-- Bind OTLP only to `127.0.0.1:4318`. Route ingest **and browser egress**
+- Bind OTLP only to `127.0.0.1` on `otlp_port`, 4318 by default. Route ingest **and browser egress**
   through `hub-redact` before persistence, logging or model output. Block
   unsanitized data, including secrets, tokens and session cookies.
-- Use SQLite WAL + FTS5 and BLAKE3-addressed Zstd blobs. Keep the state
+- Use SQLite WAL + FTS5 and BLAKE3-addressed Zstd blobs. Verify every hash of
+  a pack frame before removing loose files. Keep the state
   directory at 0700 and blobs at 0600. Confirm archival before pruning logs.
   Target idle daemon RSS under 25 MB and SessionStart under 5 ms with a
-  roughly 300-token table of contents. Fetch details on demand.
+  roughly 300-token table of contents of the current project. Fetch details on demand.
 
 ## Web and UI constraints
 

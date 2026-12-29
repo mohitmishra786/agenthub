@@ -58,7 +58,7 @@ impl Report {
         self.probe(
             "memcage",
             identity,
-            "memcage v0.1.0 POSIX leases active. Process and boot identity verified.",
+            "memcage v0.1.1 POSIX leases active. Process and boot identity verified.",
         );
         self.probe(
             "memcage.ri_phys_footprint",
@@ -130,33 +130,20 @@ impl Report {
                     "Run hub daemon to create the WAL and FTS5 index.",
                 );
             }
-            Ok(m) if m.is_file() => {
-                let wal = home
-                    .join("state.db-wal")
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() > 32);
-                match inspect_db(&file) {
-                    Ok(()) if !wal => {
-                        self.add("sqlite", "ok", "WAL, quick_check and FTS5 query passed", "")
-                    }
-                    result if wal => self.add(
-                        "sqlite",
-                        "warning",
-                        if result.is_ok() {
-                            "WAL active. Only the checkpointed WAL/FTS5 snapshot was verified."
-                        } else {
-                            "WAL active. Checkpointed snapshot could not be verified."
-                        },
-                        "Recheck after the last writer closes.",
-                    ),
-                    _ => self.add(
-                        "sqlite",
-                        "error",
-                        "WAL or SQLite/FTS5 health check failed",
-                        "Back up state and check the database and FTS5 index offline.",
-                    ),
-                }
-            }
+            Ok(m) if m.is_file() => match inspect_db(&file) {
+                Ok(source) => self.add(
+                    "sqlite",
+                    "ok",
+                    &format!("WAL, quick_check and FTS5 query passed ({source})"),
+                    "",
+                ),
+                Err(_) => self.add(
+                    "sqlite",
+                    "error",
+                    "WAL or SQLite/FTS5 health check failed",
+                    "Back up state and check the database and FTS5 index offline.",
+                ),
+            },
             _ => self.add(
                 "sqlite",
                 "error",
@@ -257,7 +244,11 @@ fn permissions(dir: &Path) -> Result<()> {
     );
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        let m = path.symlink_metadata()?;
+        let m = match path.symlink_metadata() {
+            // A running daemon packs blobs and replaces files.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            m => m?,
+        };
         if m.is_dir() {
             permissions(&path)?;
         } else {
@@ -270,15 +261,40 @@ fn permissions(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect_db(path: &Path) -> Result<()> {
-    // Immutable connections ignore the WAL and report 'delete' for journal_mode.
-    // Read SQLite's persistent WAL format bytes directly. No sidecars are created.
+/// Check a database that may be in use, without changing a file of it. Returns
+/// what was read.
+fn inspect_db(path: &Path) -> Result<&'static str> {
+    // Read SQLite's persistent WAL format bytes directly.
     let mut header = [0; 20];
     fs::File::open(path)?.read_exact(&mut header)?;
     ensure!(
         &header[..16] == b"SQLite format 3\0" && header[18..] == [2, 2],
         "expected WAL"
     );
+    let sidecar = |suffix: &str| {
+        let file = path.with_file_name(format!("state.db-{suffix}"));
+        file.symlink_metadata().ok().filter(|m| m.is_file())
+    };
+    match (sidecar("wal"), sidecar("shm")) {
+        // The index is opened read-only as well. SQLite then takes its locks
+        // without writing, and builds a private index if no writer is alive.
+        (Some(_), Some(_)) => {
+            query(path, "mode=ro&readonly_shm=1")?;
+            Ok("including the WAL")
+        }
+        // Without the index file, SQLite would have to create it here.
+        (Some(wal), None) if wal.len() > 0 => {
+            let copy = hub_adapters::snapshot::capture(path)?;
+            query(&copy.path().join("snapshot.db"), "mode=rw")?;
+            Ok("in a private copy with the WAL")
+        }
+        _ => {
+            query(path, "mode=ro&immutable=1")?;
+            Ok("no WAL to read")
+        }
+    }
+}
+fn query(path: &Path, options: &str) -> Result<()> {
     let mut uri = String::from("file:");
     use std::fmt::Write;
     for b in path.canonicalize()?.as_os_str().as_encoded_bytes() {
@@ -288,11 +304,15 @@ fn inspect_db(path: &Path) -> Result<()> {
             write!(uri, "%{b:02X}")?;
         }
     }
-    uri.push_str("?mode=ro&immutable=1");
-    let db = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
+    uri.push('?');
+    uri.push_str(options);
+    let access = if options.starts_with("mode=ro") {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let db = Connection::open_with_flags(uri, access | OpenFlags::SQLITE_OPEN_URI)?;
+    db.busy_timeout(Duration::from_secs(3))?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
     ensure!(
         db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? == "ok",

@@ -160,6 +160,19 @@ impl Cdp {
         );
         Ok(v["result"]["value"].clone())
     }
+    /// The address of the current page, if it may be loaded once more.
+    pub async fn page(&mut self) -> Result<Url> {
+        let href = self.eval("location.href").await?;
+        let url = Url::parse(href.as_str().context("missing current URL")?)?;
+        // A page that has been elsewhere cannot ask for a loopback address, and
+        // must not get one because of the reload either.
+        let allowed = self.allow_local.load(std::sync::atomic::Ordering::Acquire);
+        ensure!(
+            matches!(url.scheme(), "http" | "https") && (allowed || !fetch::local(&url)),
+            "the current page cannot be loaded again, pass a url"
+        );
+        Ok(url)
+    }
     pub async fn capture(&mut self) -> Result<String> {
         let url = Url::parse(
             self.eval("location.href")
@@ -291,14 +304,16 @@ impl Worker {
             )
         } else {
             let binary = chrome::discover(&cfg, "moli")?.canonicalize()?;
-            let blocks_files = binding::probe(&cfg, &binary, profile.path()).await?;
+            let options = binding::probe(&cfg, &binary, profile.path()).await?;
             let mut cmd = Command::new(binary);
             cmd.args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()]);
-            if blocks_files {
+            if options.blocks_files {
                 cmd.arg("--block-host-file-access");
             }
             if mode == Mode::Layout {
-                cmd.arg("--layout");
+                cmd.arg(options.layout.context("this moli has no layout mode")?);
+            } else {
+                cmd.args(options.dom);
             }
             (cmd, cfg.moli_mb, cfg.moli_idle)
         };

@@ -35,7 +35,9 @@ pub async fn inspect(cdp: &mut Cdp, cfg: &Config) -> Result<Value> {
 }
 pub async fn act(cdp: &mut Cdp, actions: &[Value]) -> Result<Value> {
     ensure!((1..=20).contains(&actions.len()), "expected 1–20 actions");
-    let before = refs(cdp, false).await?;
+    let before = refs(cdp, false)
+        .await
+        .context("inspect this page first, refs belong to one document")?;
     for a in actions {
         let id = a["ref"]
             .as_str()

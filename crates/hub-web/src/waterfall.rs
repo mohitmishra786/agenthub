@@ -20,10 +20,40 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// The current page. Its address outlives an idle browser.
+struct Page {
+    url: Url,
+    mode: Mode,
+}
+#[derive(Default)]
+struct Slot {
+    worker: Option<Worker>,
+    page: Option<Page>,
+}
+impl Slot {
+    async fn close(&mut self) -> Result<()> {
+        match self.worker.take() {
+            Some(mut worker) => worker.close().await,
+            None => Ok(()),
+        }
+    }
+    fn running(&self) -> Option<&Worker> {
+        self.worker.as_ref().filter(|w| !w.expired())
+    }
+    /// Remember where the page is now. Clicks and scripts can change it.
+    async fn remember(&mut self) -> Result<()> {
+        let worker = self.worker.as_mut().context("no browser")?;
+        self.page = Some(Page {
+            url: worker.cdp.page().await?,
+            mode: worker.mode,
+        });
+        Ok(())
+    }
+}
 #[derive(Clone)]
 pub struct Engine {
     cfg: Arc<Config>,
-    slot: Arc<Mutex<Option<Worker>>>,
+    slot: Arc<Mutex<Slot>>,
 }
 pub fn modes(cfg: &Config, url: &Url, reason: &str, paint: bool) -> Vec<Mode> {
     let hints = format!("{url} {reason}").to_lowercase();
@@ -49,17 +79,15 @@ pub fn modes(cfg: &Config, url: &Url, reason: &str, paint: bool) -> Vec<Mode> {
 }
 impl Engine {
     pub fn new(cfg: Config) -> Self {
-        let slot = Arc::new(Mutex::new(None::<Worker>));
+        let slot = Arc::new(Mutex::new(Slot::default()));
         let weak = Arc::downgrade(&slot);
         tokio::spawn(async move {
             loop {
                 sleep(Duration::from_millis(250)).await;
                 let Some(slot) = weak.upgrade() else { break };
-                let mut guard = slot.lock().await;
-                if guard.as_ref().is_some_and(Worker::expired)
-                    && let Some(mut w) = guard.take()
-                {
-                    let _ = w.close().await;
+                let mut slot = slot.lock().await;
+                if slot.worker.as_ref().is_some_and(Worker::expired) {
+                    let _ = slot.close().await;
                 }
             }
         });
@@ -69,37 +97,44 @@ impl Engine {
         }
     }
     pub async fn pid(&self) -> Option<i32> {
-        self.slot.lock().await.as_ref().map(Worker::pid)
+        self.slot.lock().await.worker.as_ref().map(Worker::pid)
     }
     pub async fn shutdown(&self) -> Result<()> {
-        if let Some(mut w) = self.slot.lock().await.take() {
-            w.close().await?
-        }
-        Ok(())
+        self.slot.lock().await.close().await
     }
     pub async fn call(&self, name: &str, v: &Value) -> Result<Value> {
         if name == "web_search" {
             return search::search(&self.cfg, v["query"].as_str().context("query required")?).await;
         }
-        let mut slot = self.slot.lock().await;
-        if name == "ui_act" || (name == "ui_screenshot" && v["url"].is_null()) {
-            let w = slot.as_mut().context("inspect a page first")?;
-            w.last = Instant::now();
-            // Loading the page again with layout would lose the state of this one.
+        let slot = &mut *self.slot.lock().await;
+        let current = name == "ui_screenshot" && v["url"].is_null();
+        let painted = slot.running().is_some_and(|w| w.mode != Mode::Dom);
+        if name == "ui_act" || (current && painted) {
+            ensure!(slot.page.is_some(), "inspect a page first");
             ensure!(
-                name == "ui_act" || w.mode != Mode::Dom,
-                "the current page has no layout, pass a url or inspect it with layout first"
+                slot.running().is_some(),
+                "the page was closed while idle, inspect it again"
             );
-            let result = timeout(H2_TIMEOUT, Self::interact(w, name, v, &self.cfg)).await;
-            if result.is_err()
-                && let Some(mut expired) = slot.take()
-            {
-                expired.close().await?;
+            let result = timeout(H2_TIMEOUT, async {
+                let w = slot.worker.as_mut().context("no browser")?;
+                w.last = Instant::now();
+                let value = Self::interact(w, name, v, &self.cfg).await;
+                let _ = slot.remember().await;
+                value
+            })
+            .await;
+            if result.is_err() {
+                slot.close().await?;
             }
             return result?;
         }
-        let raw = v["url"].as_str().context("url required")?;
-        let url = Url::parse(raw)?;
+        let raw = v["url"].as_str();
+        let url = if current {
+            self.reload(slot).await?
+        } else {
+            Url::parse(raw.context("url required")?)?
+        };
+        let raw = raw.unwrap_or_default();
         fetch::validate(&self.cfg, &url, fetch::local(&url)).await?;
         let mut reason = v["reason"].as_str().unwrap_or_default().to_owned();
         if name == "web_fetch" {
@@ -123,39 +158,60 @@ impl Engine {
         }
         let remote = !fetch::local(&url);
         let mut errors = vec![];
-        for mode in modes(
-            &self.cfg,
-            &url,
-            &reason,
-            name == "ui_screenshot" || v["layout"] == true,
-        ) {
-            if slot.as_ref().is_some_and(|w| {
+        let paint = name == "ui_screenshot" || v["layout"] == true;
+        let modes = match &slot.page {
+            Some(page) if current && page.mode == Mode::Chrome => vec![Mode::Chrome],
+            _ => modes(&self.cfg, &url, &reason, paint),
+        };
+        for mode in modes {
+            if slot.worker.as_ref().is_some_and(|w| {
                 w.mode != mode
                     || w.remote != remote
                     || w.expired()
                     || (mode != Mode::Chrome && w.count >= RECYCLE_AFTER_CONTEXTS)
-            }) && let Some(mut w) = slot.take()
-            {
-                w.close().await?
+            }) {
+                slot.close().await?;
             }
             let run = async {
-                if slot.is_none() {
-                    *slot = Some(Worker::launch_for(self.cfg.clone(), mode, remote).await?)
+                if slot.worker.is_none() {
+                    slot.worker = Some(Worker::launch_for(self.cfg.clone(), mode, remote).await?)
                 }
-                let w = slot.as_mut().unwrap();
+                let w = slot.worker.as_mut().context("no browser")?;
                 w.navigate(&url).await?;
-                Self::interact(w, name, v, &self.cfg).await
+                let value = Self::interact(w, name, v, &self.cfg).await?;
+                if slot.remember().await.is_err() {
+                    let url = url.clone();
+                    slot.page = Some(Page { url, mode });
+                }
+                Ok::<_, anyhow::Error>(value)
             };
             match timeout(H2_TIMEOUT, run).await {
-                Ok(Ok(value)) => return Ok(value),
+                Ok(Ok(mut value)) => {
+                    if current {
+                        value["re_rendered"] = true.into();
+                        value["note"] = "The page was loaded again. Clicks and typed values from before are not in this image, and old refs are invalid.".into();
+                    }
+                    return Ok(value);
+                }
                 Ok(Err(e)) => errors.push(format!("{mode:?}: {e}")),
                 Err(_) => errors.push(format!("{mode:?} timed out")),
             }
-            if let Some(mut w) = slot.take() {
-                w.close().await?
-            }
+            slot.close().await?;
         }
         anyhow::bail!("{}", clean(&errors.join("; ")))
+    }
+    /// Find the address for a screenshot of a page without a painted browser.
+    /// Only the address is used again, never the actions on the page.
+    async fn reload(&self, slot: &mut Slot) -> Result<Url> {
+        if slot.running().is_some() {
+            timeout(H2_TIMEOUT, slot.remember()).await??;
+        }
+        let page = slot.page.as_ref().context("inspect a page first")?;
+        ensure!(
+            !chrome::sensitive(&self.cfg, &page.url),
+            "capture forbidden on sensitive domain"
+        );
+        Ok(page.url.clone())
     }
     async fn interact(w: &mut Worker, name: &str, v: &Value, cfg: &Config) -> Result<Value> {
         match name {

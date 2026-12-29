@@ -14,8 +14,29 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, sync::Mutex, time::timeout};
 
+/// Options that this build of Moli lists in its help.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Options {
+    /// It can also refuse `file:` URLs and host paths itself.
+    pub blocks_files: bool,
+    /// The option for pages without layout, where it is not the only mode.
+    pub dom: Option<&'static str>,
+    /// The option for real geometry and screenshots.
+    pub layout: Option<&'static str>,
+}
+impl Options {
+    fn read(help: &str) -> Self {
+        let first = |names: &[&'static str]| names.iter().copied().find(|n| supports(help, n));
+        Self {
+            blocks_files: supports(help, "--block-host-file-access"),
+            dom: first(&["--mock"]),
+            // `--layout` is another name for it in some builds.
+            layout: first(&["--lazy", "--layout"]),
+        }
+    }
+}
 type Identity = (u64, u64, i64, i64);
-static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, (Identity, bool)>>> =
+static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, (Identity, Options)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn supports(help: &str, option: &str) -> bool {
@@ -24,16 +45,16 @@ fn supports(help: &str, option: &str) -> bool {
         line.starts_with('-') && line.split([' ', '\t', ',', '=']).any(|arg| arg == option)
     })
 }
-/// Return whether this build can also refuse `file:` URLs and host paths itself.
-pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<bool> {
+/// Read the options of this build once per binary, inside the sandbox.
+pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<Options> {
     let path = binary.canonicalize()?;
     let m = path.metadata()?;
     let identity = (m.dev(), m.ino(), m.mtime(), m.mtime_nsec());
     let mut cache = VERIFIED.lock().await;
-    if let Some((known, blocks_files)) = cache.get(&path)
+    if let Some((known, options)) = cache.get(&path)
         && *known == identity
     {
-        return Ok(*blocks_files);
+        return Ok(*options);
     }
     let mut cmd = Command::new(&path);
     cmd.args(["serve", "--help"]);
@@ -63,9 +84,9 @@ pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<bool> 
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let blocks_files = supports(&help, "--block-host-file-access");
-    cache.insert(path, (identity, blocks_files));
-    Ok(blocks_files)
+    let options = Options::read(&help);
+    cache.insert(path, (identity, options));
+    Ok(options)
 }
 pub fn endpoint(raw: &str, port: u16) -> Result<()> {
     let url = Url::parse(raw)?;
@@ -99,6 +120,15 @@ mod tests {
         ] {
             assert!(!supports(text, "--host"));
         }
+    }
+    #[test]
+    fn modes_come_from_the_help() {
+        let new = "      --mock\n          Conflicts with --lazy and --realtime\n\n  -l, --lazy\n";
+        let new = Options::read(new);
+        assert_eq!((new.dom, new.layout), (Some("--mock"), Some("--lazy")));
+        assert_eq!(Options::read("  --layout").layout, Some("--layout"));
+        // An option that is only mentioned in a description does not count.
+        assert_eq!(Options::read("  use --lazy").layout, None);
     }
     #[test]
     fn cdp_endpoint_must_match_listener() {

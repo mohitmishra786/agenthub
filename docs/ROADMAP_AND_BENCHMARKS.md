@@ -8,7 +8,7 @@ Build strictly in vertical slices so you start saving RAM and using the stack by
 
 ### Phase 0: Groundwork & 5-Test Browser Shootout (Days 1–4)
 * Capture baseline 16 GB Mac metrics (`memory_pressure`, swap deltas, `footprint`) running Claude + Codex + `cargo test`.
-* Run the 5-Test Local Benchmark Plan below to validate `wreq`, `moli`, `moli --layout`, and `chrome-headless-shell` empirically on your Mac.
+* Run the 5-Test Local Benchmark Plan below to validate `wreq`, `moli`, `moli --lazy`, and `chrome-headless-shell` empirically on your Mac.
 * Freeze the tiny shared trait contracts in `memcage-core` and `hub-schema`.
 
 ### Phase 1: Repo 1 (`memcage`) MVP — Leases, Seatbelt & Watchdog (Weeks 1–2)
@@ -61,5 +61,5 @@ Measure real Apple Silicon unified memory using Mach `ri_phys_footprint` (`proc_
 1. **Test 1 — Cold-Start & Teardown Hygiene:** Spawn each engine (`moli`, `chrome-headless-shell`) in a fresh `setpgid(0, 0)` group; measure median ms to CDP `/json/version` (target: <150 ms Tier 2, <400 ms Tier 4), idle/active `ri_phys_footprint`, and confirm `0` surviving children 200 ms after `SIGTERM` to `-pgid`.
 2. **Test 2 — Static vs. SPA Hydration Recall (20 URLs):** Test 5 static docs, 5 Next.js/Remix SSR apps (`__NEXT_DATA__`), 5 client SPAs, and 5 Cloudflare-fronted dev blogs. Measure % resolved by Tier 1 (`wreq` + hydration JSON + `dom_smoothie` + `html-to-markdown`), median latency, and false-negative escalation rate.
 3. **Test 3 — Localhost React/Tailwind UI Torture Suite (6 Cases):** Test (a) button obscured by `z-50` modal (must reject click), (b) `:hover` dropdown, (c) controlled input + file upload, (d) pointer drag-and-drop, (e) `setTimeout` + `<iframe>` mutation followed by `getBoundingClientRect()` (`moli#4942`), and (f) `console.error` + failed `fetch('/api/404')`.
-4. **Test 4 — Pixel Screenshot Fidelity (SSIM):** Render 5 Tailwind pages at `1440x900` and `390x844`; compare `moli --layout` PNGs against `chrome-headless-shell` ground truth (target: >0.95 SSIM on Flexbox/Grid at <150 MB peak RAM).
+4. **Test 4 — Pixel Screenshot Fidelity (SSIM):** Render 5 Tailwind pages at `1440x900` and `390x844`; compare `moli --lazy` PNGs against `chrome-headless-shell` ground truth (target: >0.95 SSIM on Flexbox/Grid at <150 MB peak RAM).
 5. **Test 5 — 4-Agent Concurrency & FD Soak Test:** 4 concurrent sessions × 20 navigations + 5 screenshots (80 navs, 20 screenshots). Verify macOS `memory_pressure` stays `Normal`, open FDs stay well below 1,024 across 60+ context teardowns, and average inspect payload stays under 1,200 tokens.

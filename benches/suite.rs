@@ -234,6 +234,29 @@ async fn soak(cfg: &Config, url: &str) -> Result<Value> {
         json!({"navigations":80,"screenshots":20,"inspect_tokens_estimate":total/80/4,"peak_observed_fds":fd_peak,"pressure":active,"reaped":reaped}),
     )
 }
+/// Take screenshots without an address: of a page without layout, of the page
+/// that this painted, and after the idle browser is gone.
+async fn escalation(cfg: &Config, url: &str) -> Result<Value> {
+    let engine = Engine::new(cfg.clone());
+    let refused = engine.call("ui_screenshot", &json!({})).await;
+    ensure!(refused.is_err(), "a screenshot needs a page");
+    engine.call("ui_inspect", &json!({"url":url})).await?;
+    let mut rendered = vec![];
+    for step in 0..3 {
+        if step == 2 {
+            engine.shutdown().await?;
+        }
+        let shot = engine.call("ui_screenshot", &json!({})).await?;
+        ensure!(shot["png"].is_string(), "missing screenshot");
+        rendered.push(shot["re_rendered"] == true);
+    }
+    ensure!(rendered == [true, false, true], "unexpected: {rendered:?}");
+    engine.shutdown().await?;
+    let click = json!({"actions":[{"op":"click","ref":"@e1"}]});
+    let refused = engine.call("ui_act", &click).await;
+    ensure!(refused.is_err(), "an action needs an open page");
+    Ok(json!({"re_rendered":rendered}))
+}
 pub async fn run(mut cfg: Config, mock: bool, urls: Option<&Path>) -> Result<Value> {
     let tmp = tempfile::tempdir()?;
     if mock {
@@ -302,9 +325,10 @@ pub async fn run(mut cfg: Config, mock: bool, urls: Option<&Path>) -> Result<Val
     let hydration = hydration(&cfg, &list).await?;
     let ui = interactions(&cfg, &url).await.context("interactions")?;
     let scores = fidelity(&cfg, &base).await.context("screenshots")?;
+    let escalation = escalation(&cfg, &url).await.context("escalation")?;
     let soak = soak(&cfg, &url).await.context("soak")?;
     server.abort();
     Ok(
-        json!({"mock":mock,"baseline":baseline,"cold":cold,"hydration":hydration,"interactions":ui,"fidelity":scores,"soak":soak}),
+        json!({"mock":mock,"baseline":baseline,"cold":cold,"hydration":hydration,"interactions":ui,"fidelity":scores,"escalation":escalation,"soak":soak}),
     )
 }

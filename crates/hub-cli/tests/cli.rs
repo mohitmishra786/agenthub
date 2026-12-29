@@ -121,6 +121,7 @@ fn loopback_benchmarks() -> Result<()> {
     assert_eq!(v["hydration"]["urls"], 20);
     assert_eq!(v["interactions"].as_array().unwrap().len(), 6);
     assert_eq!(v["fidelity"].as_array().unwrap().len(), 10);
+    assert_eq!(v["escalation"]["re_rendered"], json!([true, false, true]));
     assert_eq!(v["soak"]["navigations"], 80);
     assert_eq!(v["soak"]["screenshots"], 20);
     assert_eq!(v["soak"]["reaped"], true);

@@ -89,14 +89,26 @@ pub fn private_dir(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
+/// Replace a file in one step and wait until it is on disk.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write(path, bytes, true)
+}
+/// Replace a file in one step. For caches, which can be written again.
+pub fn cache_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write(path, bytes, false)
+}
+fn write(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().context("no parent")?;
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(bytes)?;
-    f.as_file().sync_all()?;
+    if sync {
+        f.as_file().sync_all()?;
+    }
     f.persist(path)?;
-    fs::File::open(dir)?.sync_all()?;
+    if sync {
+        fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -66,7 +66,7 @@ fn doctor_empty_home_does_not_initialize() -> Result<()> {
         check(&v, "memcage")["detail"]
             .as_str()
             .unwrap()
-            .contains("v0.1.0")
+            .contains("v0.1.1")
     );
     assert!(
         check(&v, "otlp")["detail"]
@@ -146,16 +146,76 @@ fn doctor_validates_sqlite_without_sidecars() -> Result<()> {
     assert_eq!(bytes, fs::read(path.join("state.db"))?);
     Ok(())
 }
+/// Everything about the files in a folder that a read-only command must keep.
+type Entry = (String, u64, u32, i64, Vec<u8>);
+fn contents(dir: &Path) -> Result<Vec<Entry>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files = vec![];
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let m = path.symlink_metadata()?;
+        let bytes = if m.is_file() {
+            fs::read(&path)?
+        } else {
+            vec![]
+        };
+        let modified = m.mtime() * 1_000_000_000 + m.mtime_nsec();
+        files.push((
+            path.display().to_string(),
+            m.ino(),
+            m.mode(),
+            modified,
+            bytes,
+        ));
+    }
+    files.sort();
+    Ok(files)
+}
 #[test]
-fn doctor_does_not_checkpoint_live_wal() -> Result<()> {
+fn doctor_reads_a_database_in_use_without_changing_it() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = state(&home)?;
-    let _db = hub_store::Store::open(&dir)?;
-    let wal = dir.join("state.db-wal");
-    let before = fs::read(&wal)?;
-    let v = doctor(&mut hub(&home), 0)?;
-    assert_eq!(check(&v, "sqlite")["status"], "warning");
-    assert_eq!(before, fs::read(wal)?);
+    let live = hub_store::Store::open(&dir)?;
+    // The daemon is in the middle of a transaction.
+    live.db
+        .execute_batch("BEGIN IMMEDIATE; CREATE TABLE extra(id);")?;
+    let healthy = |home: &tempfile::TempDir, expected: &str| -> Result<()> {
+        let before = contents(&home.path().join("state"))?;
+        let v = doctor(&mut hub(home), 0)?;
+        let result = check(&v, "sqlite");
+        assert_eq!(result["status"], "ok");
+        assert!(
+            result["detail"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+        assert_eq!(check(&v, "permissions")["status"], "ok");
+        assert_eq!(before, contents(&home.path().join("state"))?);
+        Ok(())
+    };
+    healthy(&home, "including the WAL")?;
+    live.db
+        .execute_batch("ROLLBACK; PRAGMA wal_autocheckpoint=0; CREATE TABLE extra(id);")?;
+
+    // The same files without a living writer, as after a crash.
+    for (names, expected) in [
+        (
+            ["state.db", "state.db-wal", "state.db-shm"].as_slice(),
+            "including the WAL",
+        ),
+        (&["state.db", "state.db-wal"], "private copy"),
+    ] {
+        let crashed = tempfile::tempdir()?;
+        let copy = state(&crashed)?;
+        for name in names {
+            fs::copy(dir.join(name), copy.join(name))?;
+        }
+        healthy(&crashed, expected)?;
+    }
+
+    // Damage that only the WAL contains is found.
+    live.db.execute_batch("DROP TABLE search;")?;
+    let v = doctor(&mut hub(&home), 1)?;
+    assert_eq!(check(&v, "sqlite")["status"], "error");
     Ok(())
 }
 #[test]
@@ -406,7 +466,23 @@ fn gemini_session_start_fast_path() -> Result<()> {
     assert_eq!(gemini(&home, "SessionStart", "", true)?, json!({}));
     assert!(!home.path().join("state").exists());
     let text = "context \"quoted\"\nline";
-    fs::write(state(&home)?.join("toc.txt"), text)?;
+    let dir = state(&home)?;
+    fs::write(dir.join("toc.txt"), text)?;
+    // Nothing is known about this project, only about others.
+    assert_eq!(gemini(&home, "SessionStart", "", true)?, json!({}));
+    let all = ["hook", "SessionStart", "--all-projects"];
+    for args in [
+        ["--format", "gemini-json"].as_slice(),
+        &["--format=gemini-json"],
+    ] {
+        let out = hub(&home).args(all).args(args).output()?;
+        let v: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], text);
+    }
+    assert_eq!(hub(&home).args(all).output()?.stdout, text.as_bytes());
+    fs::create_dir(dir.join("toc"))?;
+    let name = format!("toc/{}.txt", hub_trace::repo(home.path()));
+    fs::write(dir.join(name), text)?;
     let v = gemini(&home, "SessionStart", "", true)?;
     assert_eq!(v["hookSpecificOutput"]["additionalContext"], text);
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");

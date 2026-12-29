@@ -99,11 +99,15 @@ impl ServerHandler for Server {
             memory(&self.0, &req.name, &v)
         };
         Ok(match result {
-            Ok(v) if req.name == "ui_screenshot" => {
-                CallToolResult::success(vec![ContentBlock::image(
-                    v["png"].as_str().unwrap_or_default().to_string(),
-                    "image/png",
-                )])
+            Ok(mut v) if req.name == "ui_screenshot" => {
+                let png = v["png"].take();
+                let png = png.as_str().unwrap_or_default().to_string();
+                let mut content = vec![ContentBlock::image(png, "image/png")];
+                if v["re_rendered"] == true {
+                    let text = json!({"re_rendered":true,"note":v["note"]});
+                    content.push(ContentBlock::text(text.to_string()));
+                }
+                CallToolResult::success(content)
             }
             Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
             Err(e) => {

@@ -21,8 +21,11 @@ block={}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         serve) moli=1 ;;
-        --help) echo "  --host HOST"; if [ "$block" = true ]; then echo "  --block-host-file-access"; fi; exit 0 ;;
+        --help) echo "  --host HOST"; echo "  --mock"; echo "  -l, --lazy"; if [ "$block" = true ]; then echo "  --block-host-file-access"; fi; exit 0 ;;
         --block-host-file-access) test "$block" = true || exit 1; protected=1 ;;
+        --mock) dom=1 ;;
+        --lazy) test "$dom" != 1 || exit 1 ;;
+        --layout) exit 1 ;;
         --host) shift; test "$1" = 127.0.0.1 || exit 1; bound=1 ;;
         --remote-debugging-address=127.0.0.1) bound=1 ;;
         --remote-debugging-port=*) port="${{1#*=}}" ;;
@@ -32,6 +35,8 @@ while [ "$#" -gt 0 ]; do
 done
 if [ "$moli" = 1 ] && [ "$block" = true ]; then test "$protected" = 1 || exit 1; fi
 test "$bound" = 1 && test "$port" != 9222 || exit 1
+# Like Moli, refuse screenshots without layout.
+if [ "$dom" = 1 ]; then AGENTHUB_MOCK_DOM=1; export AGENTHUB_MOCK_DOM; fi
 exec '{}' bench --mock-cdp "$port"
 "#,
             cfg!(target_os = "macos"),
@@ -84,6 +89,19 @@ async fn handle(mut ws: WebSocket) {
             break;
         };
         let p = &v["params"];
+        if v["method"] == "Page.captureScreenshot"
+            && std::env::var_os("AGENTHUB_MOCK_DOM").is_some()
+        {
+            let refusal = json!({"id":v["id"],"error":{"code":-32000,"message":"no layout"}});
+            if ws
+                .send(Message::Text(refusal.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         let result = match v["method"].as_str().unwrap_or_default() {
             "Browser.getVersion" => {
                 json!({"protocolVersion":"1.3","product":"Chrome/120.0","revision":"fixture","userAgent":"fixture","jsVersion":"1"})

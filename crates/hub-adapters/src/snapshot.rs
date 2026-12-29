@@ -1,4 +1,4 @@
-//! SQLite never opens the vendor database. Capture a stable pair and let
+//! Read a database without opening it in place. Capture a stable pair and let
 //! SQLite reconstruct its own WAL index in the private temporary directory.
 use anyhow::{Result, ensure};
 use memcage_microvm::workspace::clone_file;
@@ -28,7 +28,7 @@ fn stamp(path: &Path) -> Result<Option<Stamp>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    ensure!(m.is_file(), "invalid OpenCode file");
+    ensure!(m.is_file(), "invalid database file");
     let mut header = vec![];
     fs::File::open(path)?.take(100).read_to_end(&mut header)?;
     Ok(Some(Stamp {
@@ -46,7 +46,7 @@ fn copy(src: &Path, dst: &Path, expected: &Stamp, remaining: &mut u64) -> Result
         Err(memcage_core::MemcageError::UnsupportedPlatform) => {
             ensure!(
                 expected.len <= *remaining,
-                "OpenCode copy exceeds the 256 MiB fallback budget"
+                "database copy exceeds the 256 MiB fallback budget"
             );
             *remaining -= expected.len;
             let mut out = fs::OpenOptions::new()
@@ -57,7 +57,7 @@ fn copy(src: &Path, dst: &Path, expected: &Stamp, remaining: &mut u64) -> Result
             let mut source = fs::File::open(src)?.take(expected.len);
             ensure!(
                 std::io::copy(&mut source, &mut out)? == expected.len,
-                "short OpenCode snapshot"
+                "short database snapshot"
             );
             out.flush()?;
         }
@@ -66,7 +66,7 @@ fn copy(src: &Path, dst: &Path, expected: &Stamp, remaining: &mut u64) -> Result
     let meta = dst.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.len() == expected.len,
-        "OpenCode file changed during snapshot"
+        "database changed during snapshot"
     );
     fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
     Ok(())
@@ -77,12 +77,13 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// Copy the database to `snapshot.db` in a private directory.
 pub fn capture(path: &Path) -> Result<TempDir> {
     let wal = sidecar(path, "-wal");
     let journal = sidecar(path, "-journal");
     for _ in 0..3 {
         let Some(main) = stamp(path)? else {
-            anyhow::bail!("OpenCode database missing")
+            anyhow::bail!("database missing")
         };
         let before = stamp(&wal)?;
         if stamp(&journal)?.is_some_and(|s| s.len > 0) {
@@ -90,7 +91,7 @@ pub fn capture(path: &Path) -> Result<TempDir> {
             continue;
         }
         let dir = tempfile::Builder::new()
-            .prefix("hub-opencode-")
+            .prefix("hub-snapshot-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let mut remaining = COPY_LIMIT;
@@ -110,5 +111,5 @@ pub fn capture(path: &Path) -> Result<TempDir> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    anyhow::bail!("OpenCode snapshot busy, retry next scan")
+    anyhow::bail!("database busy, retry later")
 }

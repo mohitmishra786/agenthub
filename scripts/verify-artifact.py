@@ -22,8 +22,9 @@ def verify(binary, home):
         "MEMCAGE_CACHE_DIR": str(home / "cache"),
     }
 
-    def hub(*args):
-        return subprocess.check_output([binary, *args], cwd=home, env=env)
+    def hub(*args, cwd=home, event=None):
+        event = event and json.dumps(event).encode()
+        return subprocess.check_output([binary, *args], cwd=cwd, env=env, input=event)
 
     print(hub("--version").decode().strip())
     assert json.loads(hub("doctor", "--json"))["ok"]
@@ -36,14 +37,24 @@ def verify(binary, home):
     assert plist["ProgramArguments"] == [str(binary), "daemon", "--quiet"]
     assert not (home / "Library/LaunchAgents").exists()
 
-    state.mkdir(mode=0o700)
-    context = b"project/context item #12345\n" * 40
-    (state / "toc.txt").write_bytes(context)
+    assert hub("hook", "SessionStart") == b""
+    assert not state.exists()
+    inside, outside = home / "project/src/deep", home / "elsewhere"
+    inside.mkdir(parents=True)
+    outside.mkdir()
+    git = ["git", "-c", "init.defaultBranch=main", "init", "-q", str(home / "project")]
+    subprocess.run(git, check=True, env=env)
+    for n in range(8):
+        event = {"session_id": f"item-{n}", "tool_name": "Edit", "summary": "notes " * 30}
+        hub("hook", "PostToolUse", cwd=home / "project", event=event)
+    assert hub("hook", "SessionStart", cwd=outside) == b""
+    context = hub("hook", "SessionStart", "--all-projects", cwd=outside)
+    assert context.count(b"item-") == 6 and len(context) <= 1200
     for args in [(), ("--format", "gemini-json")]:
         samples = []
         for _ in range(101):
             start = time.perf_counter_ns()
-            response = hub("hook", "SessionStart", *args)
+            response = hub("hook", "SessionStart", *args, cwd=inside)
             samples.append((time.perf_counter_ns() - start) / 1e6)
             if args:
                 obj = json.loads(response)
@@ -52,7 +63,6 @@ def verify(binary, home):
         samples = sorted(samples[1:])
         print(f"SessionStart {args[-1] if args else 'plain'} n=100 "
               f"p50={statistics.median(samples):.3f} ms p95={samples[94]:.3f} ms")
-    assert not (state / "state.db").exists()
 
     logs = home / ".claude/projects/fixture"
     logs.mkdir(parents=True)
@@ -84,8 +94,13 @@ def verify(binary, home):
         assert rows["claude"]["tokens_in"] == 1
         assert rows["claude"]["tokens_out"] == 2
         assert rows["opencode"]["tokens_in"] == 5
-        assert json.loads(hub("gc", "--vacuum", "--dry-run"))["vacuum"]["requested"]
-        print("Verified recent history, committed WAL visibility and vacuum preview")
+        before = hub("export", "--include-blobs")
+        report = json.loads(hub("gc", "--pack", "--vacuum"))
+        assert report["pack"]["requested"] and report["vacuum"]["requested"]
+        assert not [p for p in (state / "blobs").rglob("*") if p.is_file()]
+        assert hub("export", "--include-blobs") == before
+        assert json.loads(hub("doctor", "--json"))["ok"]
+        print("Verified recent history, committed WAL visibility, packing and vacuum")
     finally:
         db.close()
 

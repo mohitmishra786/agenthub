@@ -46,7 +46,7 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
 | `hub stats` | Report usage, spans, dropped batches and logical vs allocated storage. |
-| `hub hook SessionStart` | Read a cached summary. PostToolUse and SessionEnd accept JSON on stdin. Kebab-case names such as `session-start` also work. |
+| `hub hook SessionStart` | Read a cached summary of the sessions in this repository or folder. Add `--all-projects` for all. PostToolUse and SessionEnd accept JSON on stdin. Kebab-case names such as `session-start` also work. |
 | `hub handoff "Fix the test" --session run1` | Persist a scrubbed handoff and print its ID. |
 | `hub attach --raw codex` | Start a wrapped native PTY. This opens a new terminal session. |
 | `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
@@ -68,8 +68,8 @@ providers, a new state directory and platform-gated capabilities produce warning
 and exit 0. Actionable errors exit 1. The versioned JSON report includes
 `ok` and a `checks` array with a name, status, detail and remediation for each
 check. Provider values are never printed. The OTLP probe checks TCP only.
-SQLite diagnostics inspect the checkpointed database read-only and warn if
-a live WAL may contain newer changes.
+SQLite diagnostics read the database including its live WAL while the daemon
+runs, without changing a file.
 
 Preview `hub init` and review the snippets before merging them into the
 listed targets. With `--write DIR`, the parent directory must exist.
@@ -78,7 +78,9 @@ It never edits vendor settings. Put `hub` on the harness PATH and start
 `hub daemon` to collect telemetry. Claude uses `PostToolUse`. Gemini uses
 `AfterTool` and passes `--format gemini-json` on all three lifecycle hooks
 to keep stdout a single JSON object. Both can read the cached
-`SessionStart` context without opening SQLite.
+`SessionStart` context without opening SQLite. The context lists only sessions
+of the current repository, including its worktrees, or of the exact folder
+outside a repository. Without any, the hook prints nothing.
 
 ### Optional macOS background service
 

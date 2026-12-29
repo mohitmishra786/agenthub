@@ -7,6 +7,7 @@ mod init;
 #[path = "../../../benches/suite.rs"]
 mod suite;
 use clap::{Parser, Subcommand, ValueEnum};
+use hub_hook::Scope;
 use hub_schema::Config;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
@@ -72,6 +73,9 @@ enum Command {
         /// Use gemini-json for SessionStart, AfterTool and SessionEnd in Gemini CLI.
         #[arg(long, value_enum, default_value = "plain")]
         format: Format,
+        /// List the sessions of all projects at SessionStart.
+        #[arg(long)]
+        all_projects: bool,
     },
     /// Serve MCP over stdio.
     Mcp,
@@ -145,7 +149,7 @@ fn payload() -> anyhow::Result<Option<serde_json::Value>> {
     }
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
-fn hook(event: &str, format: Format) -> anyhow::Result<()> {
+fn hook(event: &str, format: Format, scope: Scope) -> anyhow::Result<()> {
     let run = || -> anyhow::Result<String> {
         use anyhow::Context;
         let event = hub_hook::canonical(event).context("unknown lifecycle event")?;
@@ -160,8 +164,10 @@ fn hook(event: &str, format: Format) -> anyhow::Result<()> {
         };
         let root = std::env::current_dir()?;
         match format {
-            Format::GeminiJson => Ok(hub_hook::gemini(&home, event, &input, &root)?.to_string()),
-            Format::Plain => hub_hook::handle(&home, event, &input, &root),
+            Format::GeminiJson => {
+                Ok(hub_hook::gemini(&home, event, &input, &root, scope)?.to_string())
+            }
+            Format::Plain => hub_hook::plain(&home, event, &input, &root, scope),
         }
     };
     match run() {
@@ -175,22 +181,33 @@ fn hook(event: &str, format: Format) -> anyhow::Result<()> {
     Ok(())
 }
 /// Recognize the only read-only command with a sub-5 ms budget, in any spelling.
-fn startup_hook() -> Option<Format> {
-    let args: Vec<_> = std::env::args().skip(1).take(5).collect();
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (event, format) = match args.as_slice() {
-        ["hook", event] => (event, Format::Plain),
-        ["hook", event, "--format", "gemini-json"] => (event, Format::GeminiJson),
-        _ => return None,
-    };
-    (hub_hook::canonical(event) == Some("SessionStart")).then_some(format)
+/// Anything unusual goes through clap, which gives the same result or an error.
+fn startup_hook(mut args: impl Iterator<Item = String>) -> Option<(Format, Scope)> {
+    if args.next()? != "hook" || hub_hook::canonical(&args.next()?) != Some("SessionStart") {
+        return None;
+    }
+    let (mut format, mut scope) = (Format::Plain, Scope::Project);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--all-projects" if scope == Scope::Project => scope = Scope::All,
+            "--format" if format == Format::Plain && args.next()? == "gemini-json" => {
+                format = Format::GeminiJson
+            }
+            _ => return None,
+        }
+    }
+    Some((format, scope))
 }
 fn main() -> anyhow::Result<()> {
     // Must stay first. Confined commands start through another copy of this program.
     hub_capsule::dispatch();
     // Skip clap, configuration, SQLite, and the async runtime on this path.
-    if let Some(format) = startup_hook() {
-        return hook("SessionStart", format);
+    if let Some((format, scope)) = startup_hook(
+        std::env::args_os()
+            .skip(1)
+            .map_while(|a| a.into_string().ok()),
+    ) {
+        return hook("SessionStart", format, scope);
     }
     let cli = Cli::parse();
     let cmd = cli.command;
@@ -248,7 +265,18 @@ fn main() -> anyhow::Result<()> {
     match cmd {
         Some(Command::Doctor { json }) => doctor::run(json),
         Some(Command::Init { write, .. }) => init::run(write.as_deref())?,
-        Some(Command::Hook { event, format }) => hook(&event, format)?,
+        Some(Command::Hook {
+            event,
+            format,
+            all_projects,
+        }) => {
+            let scope = if all_projects {
+                Scope::All
+            } else {
+                Scope::Project
+            };
+            hook(&event, format, scope)?
+        }
         Some(Command::Daemon {
             prune,
             dry_run,

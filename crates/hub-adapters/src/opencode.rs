@@ -33,7 +33,7 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn open(path: &Path) -> Result<Option<Self>> {
-        let scratch = super::opencode_copy::capture(path)?;
+        let scratch = super::snapshot::capture(path)?;
         let db = Connection::open_with_flags(
             scratch.path().join("snapshot.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,

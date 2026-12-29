@@ -15,15 +15,20 @@ the previous context. Separate MCP processes have separate lifetimes.
 Inspect returns compact references and a scrubbed DOM blob ID for `read_blob`.
 Use layout mode for hit testing, hover and geometry. Pass `reason` such as
 `animation`, `iframe` or `webfont` to select Chrome. A screenshot without
-a URL targets the current page, which must have been opened with
-`"layout":true`, by an earlier screenshot or in Chrome. Use an explicit URL for
-a fresh layout navigation. Ref IDs belong to the current document and can change after actions.
+a URL shows the current page. If that page has no layout or its browser ended
+after being idle, it is loaded again from its current address, and the answer
+contains `"re_rendered":true`. Clicks and typed values are not repeated, so such
+an image shows a fresh page and its refs need a new inspect. Inspect with
+`"layout":true` first to capture a state that you reached by actions. Ref IDs belong to the current document and can change after actions.
 
 ## Browser isolation
 
 Each real launch needs macOS Seatbelt and a private GuiTier4 profile.
 Moli must list `--host` in `moli serve --help`. The probe runs inside
-the sandbox and is cached by binary path and file identity. When the binary
+the sandbox and is cached by binary path and file identity. It also finds the
+option for each mode: `--mock` for DOM workers and `--lazy` for layout workers.
+A build that lists no layout option is skipped for screenshots, and Chrome is
+used if installed. When the binary
 advertises `--block-host-file-access`, the launcher passes it to both DOM and
 layout workers. Seatbelt confinement is required in either case. Both browsers
 bind an ephemeral port on `127.0.0.1`. The returned WebSocket endpoint

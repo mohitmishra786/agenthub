@@ -27,6 +27,7 @@ with Claude, Codex and Cargo running under typical load.
 | `hydration` | Tier 1 successes, median latency and unresolved fraction of the first ten URLs |
 | `interactions` | Overlay hit test, hover, controlled input and upload, drag, delayed iframe geometry, failed network call with console error |
 | `fidelity` | Ten luma SSIM comparisons over 8×8 windows, five fixture layouts at two viewport sizes |
+| `escalation` | Screenshots without a URL: of a DOM page, of the painted page and after the browser ended. Whether each one was rendered again |
 | `soak` | Four concurrent callers sharing a browser slot, 80 navigations, 20 captures, approximate token size, observed FDs and idle teardown |
 
 The local fixture includes React and prebuilt Tailwind utilities. It does not
@@ -41,8 +42,9 @@ uses the configured Moli timeout, 90 seconds by default.
 Run `python3 scripts/verify-artifact.py /absolute/path/to/hub` from the
 repository root to exercise a candidate binary. The script supplies a fresh
 private home, synthetic vendor inputs and temporary memcage roots. It validates
-the generated plist, both startup hook formats, the default history cutoff,
-visibility of committed OpenCode WAL frames and the vacuum preview. It never
+the generated plist, both startup hook formats and their project scope, the
+default history cutoff, visibility of committed OpenCode WAL frames, packing and
+vacuum. It never
 loads a service or reads live vendor settings. Reported latency includes process
 startup over 100 launches per mode after a warm-up. Compare optimized binaries
 on the same host and distinguish these results from debug-build timings.
