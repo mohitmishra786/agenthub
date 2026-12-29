@@ -6,8 +6,9 @@ use serde_json::Value;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::Duration,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const KINDS: [HarnessKind; 4] = [
@@ -200,6 +201,24 @@ pub(crate) fn warn(cfg: &Config, h: &Harness, mode: AuthMode, keychain: &str, pr
     }
 }
 
+/// The output of a command that answers with a few lines, or nothing if it hangs.
+fn answer(mut cmd: Command, limit: Duration) -> Option<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().ok()
+}
+
 /// Runs the vendor's own status command. Its output may name the user, so only the
 /// kind of login is taken from it.
 fn login(kind: HarnessKind) -> Option<String> {
@@ -209,11 +228,13 @@ fn login(kind: HarnessKind) -> Option<String> {
         _ => return None,
     };
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args);
     for name in BILLING {
         cmd.env_remove(name);
     }
-    let out = cmd.output().ok()?;
+    let Some(out) = answer(cmd, Duration::from_secs(10)) else {
+        return Some("login unknown, because its CLI does not answer".into());
+    };
     let text = String::from_utf8_lossy(&out.stdout);
     if kind == HarnessKind::ClaudeCode {
         let v: Value = serde_json::from_str(&text).ok()?;
@@ -317,6 +338,17 @@ pub fn status(cfg: &Config, project: &Path, probe: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_hanging_command_is_ended() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let out = answer(sh("echo yes"), Duration::from_secs(30)).unwrap();
+        assert_eq!(out.stdout, b"yes\n");
+        assert!(answer(sh("exec sleep 30"), Duration::from_millis(50)).is_none());
+    }
     #[test]
     fn times_of_the_keychain() {
         assert_eq!(epoch("19700101000000"), Some(0));

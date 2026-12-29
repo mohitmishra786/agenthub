@@ -477,10 +477,13 @@ fn agents_reach_the_hub_through_its_relay() -> Result<()> {
         text.matches("tools 11").count() == 2 && text.matches("hook works").count() == 2
     });
     t.press("\x1cq");
+    // There is only a question while an agent still seems to work.
     t.wait("end or question", |t| {
-        t.text().contains("End all agents") || t.text().contains("Ending")
+        t.text().contains("End all agents") || t.text().contains("ah ended")
     });
-    t.press("y");
+    if t.text().contains("End all agents") {
+        t.press("y");
+    }
     t.ended(&h);
     Ok(())
 }
