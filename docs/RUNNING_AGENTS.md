@@ -123,7 +123,10 @@ read = ["~/team/skills"]        # more folders for all agents
 ```
 
 Skills are also protected in the project, so an agent cannot switch to a branch with
-other skills in `.claude/skills`. To install or edit skills, or to let Codex update
+other skills in `.claude/skills`. It also cannot create `.agents` or the folder of
+another agent in a project without one, or move these folders, because skills could
+come along. `ah` creates the agent's own folder, such as `.claude`, and removes it at
+the end if it is still empty. To install or edit skills, or to let Codex update
 the ones that it brings along, start the agent without `ah` or with `--no-sandbox`.
 
 ## MCP servers

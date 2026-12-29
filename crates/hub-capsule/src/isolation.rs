@@ -1,4 +1,5 @@
 //! Compose memcage's policy, cache and VM APIs without implementing a sandbox here.
+use crate::skills::Made;
 use crate::{
     lease::{self, Job},
     preset::{self, Launch},
@@ -28,6 +29,7 @@ pub(crate) struct Resources {
     caches: Option<CacheLease>,
     scratch: Option<Scratch>,
     slot: Option<std::fs::File>,
+    made: Made,
 }
 
 fn options(cfg: &Config, profile: SandboxProfile) -> Result<PolicyOptions> {
@@ -260,6 +262,7 @@ impl Job {
                 let policy = compile_with(&spec, &opts)? + &access.rules;
                 self.policy = tagged(&policy, &self.id);
                 self.skills = access.skills;
+                self.resources.made = Made::new(&access.missing)?;
             }
         }
         self.resources.caches = Some(caches);

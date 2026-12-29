@@ -2,7 +2,7 @@
 //! Agents read them and never change them, because a changed skill would act in every
 //! later session, outside of any sandbox too.
 use crate::preset::{self, folder};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hub_schema::{Config, Harness, HarnessKind};
 use serde_json::{Value, json};
 use std::{
@@ -310,10 +310,13 @@ pub(crate) struct Grants {
     pub read: Vec<PathBuf>,
     /// The same and more, which must not change.
     pub locked: Vec<PathBuf>,
+    /// Folders of the agent itself that do not exist yet.
+    pub missing: Vec<PathBuf>,
 }
 impl Grants {
     /// Rules that come after all others and decide. A folder could be moved away,
-    /// changed there and moved back, so the folders around it stay in place.
+    /// changed there and moved back, so the folders around it stay in place. One that
+    /// does not exist could be made elsewhere with skills in it and then moved here.
     pub fn rules(&self, home: &Path) -> String {
         let mut text = String::new();
         let mut around = BTreeSet::new();
@@ -325,22 +328,84 @@ impl Grants {
                 "(deny file-write* (subpath \"{}\"))\n",
                 preset::quote(name)
             ));
-            if path.symlink_metadata().is_ok() {
-                around.extend(
-                    path.ancestors()
-                        .skip(1)
-                        .take_while(|d| !home.starts_with(d) && d.components().count() > 2),
-                );
-            }
+            around.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|d| !home.starts_with(d) && d.components().count() > 2),
+            );
         }
-        for dir in around.iter().filter_map(|d| d.to_str()) {
+        for dir in around {
+            let Some(name) = dir.to_str() else { continue };
+            let create = match dir.symlink_metadata() {
+                Ok(_) => "",
+                Err(_) => " file-write-create",
+            };
             text.push_str(&format!(
-                "(deny file-write-unlink (literal \"{}\"))\n",
-                preset::quote(dir)
+                "(deny file-write-unlink{create} (literal \"{}\"))\n",
+                preset::quote(name)
             ));
         }
         text
     }
+}
+/// Folders that `ah` made for an agent, which may fill them but not create them.
+/// Those that are still empty go away with the agent.
+#[derive(Default)]
+pub(crate) struct Made(Vec<PathBuf>);
+impl Made {
+    pub fn new(missing: &[PathBuf]) -> Result<Self> {
+        let mut made = Self::default();
+        for path in missing {
+            let new: Vec<_> = path.ancestors().take_while(|d| !d.exists()).collect();
+            for dir in new.into_iter().rev() {
+                match std::fs::create_dir(dir) {
+                    Ok(()) => made.0.push(dir.into()),
+                    // Another agent that starts at the same time was faster.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("cannot create {}", dir.display()));
+                    }
+                }
+            }
+        }
+        Ok(made)
+    }
+}
+impl Drop for Made {
+    fn drop(&mut self) {
+        for dir in self.0.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+/// Parents of the folders of skills that the agent itself uses.
+fn missing(
+    cfg: &Config,
+    kind: Option<HarnessKind>,
+    home: &Path,
+    project: &Path,
+    inside: &Path,
+) -> Vec<PathBuf> {
+    let Some(kind) = kind else { return vec![] };
+    let name = match kind {
+        HarnessKind::ClaudeCode => ".claude",
+        HarnessKind::Codex => ".codex",
+        HarnessKind::OpenCode => ".opencode",
+        HarnessKind::GeminiCli => ".gemini",
+    };
+    let foreign = home.join(".claude/skills");
+    let mut all: Vec<_> = own(kind, home)
+        .iter()
+        .filter(|p| kind == HarnessKind::ClaudeCode || **p != foreign)
+        .filter_map(|p| p.parent().map(Path::to_owned))
+        .collect();
+    if !cfg.read_only {
+        all.extend([project.join(name), inside.join(name)]);
+    }
+    all.retain(|p| p.symlink_metadata().is_err());
+    all.sort();
+    all.dedup();
+    all
 }
 pub(crate) fn grants(
     cfg: &Config,
@@ -351,7 +416,10 @@ pub(crate) fn grants(
 ) -> Result<Grants> {
     let roots = roots(cfg, kind, home, project, inside)?;
     let s = survey(&rules(cfg, home, project), &roots);
-    let mut grants = Grants::default();
+    let mut grants = Grants {
+        missing: missing(cfg, kind, home, project, inside),
+        ..Default::default()
+    };
     if cfg.skills.enabled {
         grants.read.extend(s.open.iter().chain(&s.links).cloned());
     }

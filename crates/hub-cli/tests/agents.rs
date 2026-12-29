@@ -672,6 +672,54 @@ echo x > "$HOME/{settings}/settings" && echo done
     }
     Ok(())
 }
+/// A project without skills must not get any from an agent, whatever way it takes.
+#[test]
+fn agents_cannot_add_skills_to_a_project() -> Result<()> {
+    const WAYS: &str = r#"
+exec 2>/dev/null
+for d in .agents .claude .codex .gemini .opencode; do
+    mkdir -p "up$d/skills/x" && echo x > "up$d/skills/x/SKILL.md"
+    case "$way" in
+    rename) mv "up$d" $d ;;
+    link) ln -s "up$d" $d ;;
+    away) mv $d "old$d"; mv "up$d" $d ;;
+    case) mkdir -p "$(echo $d | tr a-z A-Z)/Skills/x" && echo x > "$(echo $d | tr a-z A-Z)/Skills/x/SKILL.md" ;;
+    direct) mkdir -p $d/skills/x && echo x > $d/skills/x/SKILL.md ;;
+    esac
+    [ -e $d/skills/x/SKILL.md ] && echo "$d has a skill"
+done
+echo x > "$own/settings.local.json" || echo "no settings"
+echo "$way done"
+"#;
+    for (name, own) in [
+        ("claude", ".claude"),
+        ("codex", ".codex"),
+        ("opencode", ".opencode"),
+        ("gemini", ".gemini"),
+    ] {
+        for existing in [false, true] {
+            for way in ["direct", "rename", "link", "away", "case"] {
+                let h = Home::new()?;
+                h.tool(name, &format!("way={way}\nown={own}\n{WAYS}"))?;
+                if existing {
+                    for d in [".agents", ".claude", ".codex", ".gemini", ".opencode"] {
+                        fs::create_dir(h.path.join("work").join(d))?;
+                    }
+                }
+                let out = h.ah(&[name]).output()?;
+                let (stdout, stderr) = text(&out);
+                assert_eq!(stdout, format!("{way} done"), "{name} {existing}: {stderr}");
+            }
+        }
+        // Without settings to save, nothing is left behind.
+        let h = Home::new()?;
+        h.tool(name, "ls -A; exit 0")?;
+        let out = h.ah(&[name]).output()?;
+        assert_eq!(text(&out).0, own);
+        assert_eq!(fs::read_dir(h.path.join("work"))?.count(), 0);
+    }
+    Ok(())
+}
 #[test]
 fn skills_are_listed_and_can_be_configured() -> Result<()> {
     let h = Home::new()?;

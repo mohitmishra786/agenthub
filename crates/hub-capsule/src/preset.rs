@@ -53,6 +53,8 @@ pub(crate) struct Access {
     pub rules: String,
     /// Skills that the agent must not change.
     pub skills: Vec<PathBuf>,
+    /// Folders that the agent uses and must not create itself.
+    pub missing: Vec<PathBuf>,
 }
 
 pub(crate) fn home() -> Result<PathBuf> {
@@ -340,7 +342,12 @@ pub(crate) fn access(
     let shared = shared.filter(|p| !a.deny.iter().any(|d| p.starts_with(d)));
     a.read.extend(shared.cloned().collect::<Vec<_>>());
     a.rules.push_str(&skills.rules(&home));
+    a.missing = skills.missing;
     a.skills = skills.locked;
+    let around = a.skills.iter().filter_map(|p| p.parent());
+    let around = around.filter(|d| !d.exists() && !a.missing.iter().any(|m| m == d));
+    let around: Vec<_> = around.map(Path::to_owned).collect();
+    a.skills.extend(around);
 
     // Settings of administrators. Codex does not start without looking for them.
     let domain = match kind(cfg, launch.harness) {
