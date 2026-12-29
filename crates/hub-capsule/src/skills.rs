@@ -122,7 +122,12 @@ fn own(kind: HarnessKind, home: &Path) -> Vec<PathBuf> {
         HarnessKind::Codex => vec![folder("CODEX_HOME", home.join(".codex")).join("skills")],
         HarnessKind::OpenCode => {
             let dir = folder("XDG_CONFIG_HOME", home.join(".config")).join("opencode");
-            vec![dir.join("skill"), dir.join("skills")]
+            // OpenCode also loads the skills of Claude Code.
+            vec![
+                dir.join("skill"),
+                dir.join("skills"),
+                home.join(".claude/skills"),
+            ]
         }
         HarnessKind::GeminiCli => {
             let dir = folder("GEMINI_CLI_HOME", home.into()).join(".gemini");
@@ -381,17 +386,17 @@ pub fn list(cfg: &Config, inside: &Path) -> Result<Value> {
         let mut roots = roots(cfg, h.kind, &home, &project, &inside)?;
         // Other harnesses do not look at these.
         let mine = match h.kind {
-            Some(HarnessKind::ClaudeCode) => ".claude/",
-            Some(HarnessKind::Codex) => ".codex/",
-            Some(HarnessKind::GeminiCli) => ".gemini/",
-            _ => ".opencode/",
+            Some(HarnessKind::ClaudeCode) => &[".claude/"][..],
+            Some(HarnessKind::Codex) => &[".codex/"],
+            Some(HarnessKind::GeminiCli) => &[".gemini/"],
+            _ => &[".opencode/", ".claude/"],
         };
         roots.retain(|r| {
             let dir = r.path.strip_prefix(&project).unwrap_or(&r.path);
             !r.foreign
                 || dir
                     .to_str()
-                    .is_some_and(|d| d.contains(mine) || d.contains(".agent"))
+                    .is_some_and(|d| d.contains(".agent") || mine.iter().any(|m| d.contains(m)))
         });
         for found in survey(&rules, &roots).found {
             rows.entry(found.path.clone())

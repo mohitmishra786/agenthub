@@ -108,7 +108,7 @@ agents, the same folders in the project, and the folders of each harness:
 | --- | --- |
 | `claude` | `~/.claude/skills`, `.claude/skills` |
 | `codex` | `~/.codex/skills`, `.codex/skills` |
-| `opencode` | `skill` and `skills` in `~/.config/opencode` and `.opencode` |
+| `opencode` | `skill` and `skills` in `~/.config/opencode` and `.opencode`, and the folders of `claude` |
 | `gemini`, `antigravity` | `skills`, `config/skills`, `antigravity/skills` and `antigravity-cli/skills` in `~/.gemini`, and `.gemini/skills` |
 
 A link to a skill opens that skill and nothing next to it. A link stays closed when

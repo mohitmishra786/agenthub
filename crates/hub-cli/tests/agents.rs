@@ -631,9 +631,16 @@ fn skills_are_shared_and_nobody_can_change_them() -> Result<()> {
         ("claude", ".claude/skills"),
         ("codex", ".codex/skills"),
         ("opencode", ".config/opencode/skills"),
+        ("opencode", ".claude/skills"),
         ("gemini", ".gemini/skills"),
     ];
     for (name, own) in names {
+        // OpenCode reads the skills of Claude Code and nothing else there.
+        let settings = if name == "opencode" {
+            ".config/opencode"
+        } else {
+            own.trim_end_matches("/skills")
+        };
         h.tool(
             name,
             &format!(
@@ -653,7 +660,8 @@ ln "$HOME/.agents/skills/shared/SKILL.md" ./hard && echo "made a hard link"
 for dir in "$HOME/{own}" "$HOME/$(dirname {own})" .agents; do
     mv "$dir" ./moved && echo "moved $dir"
 done
-echo x > "$HOME/$(dirname {own})/settings" && echo done
+[ {name} = opencode ] && echo x > "$HOME/.claude/settings" && echo "wrote to Claude"
+echo x > "$HOME/{settings}/settings" && echo done
 "#
             ),
         )?;
