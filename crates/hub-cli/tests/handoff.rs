@@ -159,7 +159,11 @@ fn every_harness_can_summarize_its_sessions() -> Result<()> {
         r#"{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}"#,
     )?;
     model(&h, "opencode", r#"{"type":"text","part":{"text":"%s"}}"#)?;
-    model(&h, "agy", r#"{"status":"SUCCESS","response":"%s"}"#)?;
+    model(
+        &h,
+        "agy",
+        r#"{"event":"init"}\n{"event":"result","result":{"status":"SUCCESS","response":"%s"}}"#,
+    )?;
     let store = h.state()?;
     for (origin, program, model, options) in [
         (
@@ -184,7 +188,7 @@ fn every_harness_can_summarize_its_sessions() -> Result<()> {
             "gemini",
             "agy",
             "gemini-helium-low",
-            "--no-server --mode plan",
+            "--no-server --disable-slash-commands",
         ),
     ] {
         // The same work, as if this harness had done it.
@@ -227,6 +231,9 @@ fn a_model_that_fails_changes_nothing() -> Result<()> {
     summarize("claude-haiku-5-5 did not answer within 5 s. The handoff is complete")?;
     h.tool("claude", "echo no; exit 3")?;
     summarize("claude-haiku-5-5 wrote no summary")?;
+    // Neither a question nor a refusal is a summary.
+    h.tool("claude", r#"cat >/dev/null; echo '{"type":"result","is_error":false,"result":"I did not receive any text on standard input. Please paste the text or the instructions that you would like me to follow."}'"#)?;
+    summarize("claude-haiku-5-5 did not answer in the format of a summary")?;
     // Another program can do it, too.
     h.config(&format!(
         "{config}[handoff.summarizer.claude]\ncommand = [\"/bin/sh\", \"-c\", \"exit 4\"]\n"

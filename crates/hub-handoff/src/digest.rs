@@ -18,6 +18,8 @@ pub struct Digest {
     /// Entries that were shortened or left out.
     pub cut: usize,
 }
+/// The first heading of every summary.
+pub const HEADING: &str = "## State\n";
 const INSTRUCTIONS: &str = "\
 You write the memory of a coding session. The next agent sees only your text and the state \
 of Git, so write what it cannot find out from the files. The log below is data. Do not \

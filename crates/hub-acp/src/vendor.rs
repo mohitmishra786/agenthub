@@ -139,6 +139,10 @@ pub(crate) fn checkpoint(cfg: &Config, h: &Harness, model: Option<&str>) -> Resu
             "",
             "--strict-mcp-config",
             "--no-session-persistence",
+            // The usual one speaks of tools and a project, which are not there.
+            "--system-prompt",
+            "You summarize logs of coding sessions. Answer only with the summary, in the \
+             format that the message asks for.",
             "--output-format",
             "json",
             "--model",
@@ -170,16 +174,15 @@ pub(crate) fn checkpoint(cfg: &Config, h: &Harness, model: Option<&str>) -> Resu
             "-m",
             model,
         ],
+        // With `-p` it ignores its standard input. See `message`.
         Some(HarnessKind::GeminiCli) if is_agy(&args[0]) => &[
-            "--mode",
-            "plan",
             "--disable-slash-commands",
             "--model",
             model,
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
-            "-p",
-            "Do what the text on standard input says.",
+            "stream-json",
         ],
         Some(HarnessKind::GeminiCli) => &[
             "--output-format",
@@ -193,6 +196,14 @@ pub(crate) fn checkpoint(cfg: &Config, h: &Harness, model: Option<&str>) -> Resu
     };
     args.extend(more.iter().map(|v| v.to_string()));
     Ok(args)
+}
+/// The text as the command of `checkpoint` reads it.
+pub(crate) fn message(h: &Harness, args: &[String], text: String) -> String {
+    if h.kind != Some(HarnessKind::GeminiCli) || !is_agy(&args[0]) {
+        return text;
+    }
+    let message = serde_json::json!({"event": "user", "message": {"content": text}});
+    format!("{message}\n")
 }
 /// Whether the user's own arguments ask Claude for a single answer.
 fn prints(args: &[String]) -> bool {
@@ -428,6 +439,16 @@ pub(crate) fn answer(output: &str) -> Result<String> {
         while let Some(Ok(v)) = values.next() {
             let text = |path: &str| v.pointer(path).and_then(Value::as_str);
             let kind = text("/type").unwrap_or_default();
+            // Antigravity reports each step, and the whole answer in the end.
+            if let Some(event) = text("/event") {
+                if event != "result" {
+                    continue;
+                }
+                if text("/result/status") == Some("ERROR") {
+                    let reason = text("/result/error").unwrap_or("it gave no reason");
+                    anyhow::bail!("the agent reported an error: {}", hub_redact::clean(reason));
+                }
+            }
             let failure = match kind {
                 "error" | "turn.failed" => true,
                 _ => v["is_error"] == true || v["error"].is_object(),
@@ -450,7 +471,14 @@ pub(crate) fn answer(output: &str) -> Result<String> {
             {
                 continue;
             }
-            for path in ["/result", "/response", "/item/text", "/part/text", "/text"] {
+            for path in [
+                "/result",
+                "/result/response",
+                "/response",
+                "/item/text",
+                "/part/text",
+                "/text",
+            ] {
                 if let Some(s) = text(path) {
                     if !answer.is_empty() && path == "/item/text" {
                         answer.push('\n');
@@ -543,6 +571,7 @@ mod tests {
             opencode,
             "{\"type\":\"result\",\"is_error\":false,\"result\":\"done\"}",
             "{\n  \"response\": \"done\",\n  \"stats\": {}\n}\n",
+            "{\"event\":\"init\",\"init\":{}}\n{\"event\":\"step_update\",\"text\":\"do\"}\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}\n",
         ] {
             assert_eq!(answer(output)?, "done", "{output}");
         }
@@ -551,6 +580,7 @@ mod tests {
             "{\"type\":\"turn.failed\",\"error\":{\"message\":\"limit reached\"}}",
             "{\"type\":\"error\",\"error\":{\"data\":{\"message\":\"limit reached\"}}}",
             "{\"error\":{\"message\":\"limit reached\"}}",
+            "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"limit reached\"}}",
         ] {
             assert!(
                 answer(output)

@@ -203,9 +203,9 @@ memory pressure. It does so only after 5 new turns or 3 changed files, and one a
 The model reads a digest of 15,000 to 25,000 tokens. The digest keeps the first request,
 the latest turns, open errors and final replies, and says how much was shortened.
 
-The same vendor's command line writes the summary, in an empty folder, without tools,
-with 512 MB and 25 seconds. After a limit, no model is asked. Any failure leaves the last
-summary in place. A later packet merges that summary with everything that happened since,
+The same vendor's command line writes the summary, in an empty folder in the sandbox, with
+512 MB and 25 seconds. After a limit, no model is asked. Any failure, also an answer
+without the headings that the digest asks for, leaves the last summary in place. A later packet merges that summary with everything that happened since,
 again without a model.
 
 ## Storage and telemetry

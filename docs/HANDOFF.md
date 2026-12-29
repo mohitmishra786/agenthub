@@ -97,8 +97,9 @@ checkpoints = true
 | OpenCode | `opencode/deepseek-v4.1-flash-free` |
 | Antigravity | `gemini-helium-low` |
 
-`ah` starts the official program of the vendor that has the session, in an empty folder and
-without tools. It gets a digest of about 20,000 tokens. One summary runs at a time, only
+`ah` starts the official program of the vendor that has the session, in an empty folder in
+the sandbox. It gets a digest of about 20,000 tokens. An answer without the headings that
+the digest asks for, such as a refusal or a question, is not used. One summary runs at a time, only
 after 5 new turns or 3 changed files, and not after a limit. If it fails or takes more than
 25 seconds, nothing changes, and the page is complete without it.
 
@@ -121,7 +122,7 @@ memory_mb = 512
 
 [handoff.summarizer.codex]         # another model or program for one agent
 model = "gpt-6-luna"
-# command = ["my-summarizer"]      # reads the digest from its input, prints the summary
+# command = ["my-summarizer"]      # reads the digest from its input, prints "## State" and more
 # profile = "work"                 # API account from [auth.profiles]
 ```
 

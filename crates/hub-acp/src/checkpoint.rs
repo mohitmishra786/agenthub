@@ -3,7 +3,7 @@
 //! last summary and compiles everything after it.
 use crate::{Job, prepare, vendor, vendor::Purpose};
 use anyhow::{Context, Result, ensure};
-use hub_handoff::digest::{Digest, digest};
+use hub_handoff::digest::{Digest, HEADING, digest};
 use hub_schema::{Config, Harness};
 use hub_store::{Limits, Session, Store, Summary, millis};
 use std::{fs::File, os::unix::fs::OpenOptionsExt, time::Duration};
@@ -104,8 +104,22 @@ fn plan(cfg: &Config, session: &str, why: Why) -> Result<std::result::Result<Pla
         session: s,
     }))
 }
+/// The answer from its first heading on. Without it, the model refused, asked something
+/// back or never got the log, and the next agent must not read that as a fact.
+fn summary(answer: &str) -> Option<&str> {
+    let start = answer
+        .match_indices(HEADING)
+        .map(|(at, _)| at)
+        .find(|at| *at == 0 || answer.as_bytes()[at - 1] == b'\n')?;
+    Some(answer[start..].trim())
+}
 /// The harness of a session, or the one that the user chose for its summaries.
-fn job(cfg: &Config, origin: &str, dir: &std::path::Path) -> Result<(Job, String)> {
+fn job(
+    cfg: &Config,
+    origin: &str,
+    dir: &std::path::Path,
+    text: String,
+) -> Result<(Job, String, String)> {
     let own = cfg.handoff.summarizer.get(origin);
     let mut c = cfg.clone();
     c.quiet = true;
@@ -150,9 +164,10 @@ fn job(cfg: &Config, origin: &str, dir: &std::path::Path) -> Result<(Job, String
             (h, args, model)
         }
     };
+    let text = vendor::message(&h, &args, text);
     let (mut job, _) = prepare(&c, &h, args, Purpose::Checkpoint, None, 0, Some(dir))?;
     job.command.env(VARIABLE, "1");
-    Ok((job, model))
+    Ok((job, model, text))
 }
 /// Lets the small model summarize a session, unless too little happened or nothing may be
 /// spent. An error means that there is no new summary and never that something is lost.
@@ -173,11 +188,10 @@ pub async fn run(cfg: &Config, session: &str, why: Why) -> Result<Done> {
                 .prefix(hub_handoff::CHECKPOINTS)
                 .tempdir()
         })?;
-    let (job, model) = job(cfg, &plan.session.origin, dir.path())?;
+    let (job, model, text) = job(cfg, &plan.session.origin, dir.path(), plan.digest.text)?;
     let mut lease = job.piped(cfg)?;
     let mut input = lease.stdin.take().context("no input")?;
     let mut output = lease.stdout.take().context("no output")?.take(4 << 20);
-    let text = plan.digest.text;
     let talk = async {
         let write = async {
             // A program that does not read everything can still answer.
@@ -214,7 +228,7 @@ pub async fn run(cfg: &Config, session: &str, why: Why) -> Result<Done> {
     tokio::task::spawn_blocking(move || {
         let db = Store::open(&c.home)?;
         let body = match (answer, ended.success()) {
-            (Ok(body), Ok(())) => hub_redact::clean(body.trim()),
+            (Ok(body), Ok(())) => hub_redact::clean(summary(&body).unwrap_or_default()),
             (answer, ended) => {
                 let error = match (answer, ended) {
                     (Err(e), _) | (_, Err(e)) => e,
@@ -233,7 +247,10 @@ pub async fn run(cfg: &Config, session: &str, why: Why) -> Result<Done> {
                 return Err(error.context(format!("{model} wrote no summary")));
             }
         };
-        ensure!(body.len() > 80, "{model} wrote no summary");
+        ensure!(
+            body.len() > 80,
+            "{model} did not answer in the format of a summary"
+        );
         let summary = Summary {
             session: id,
             ts: millis(),
@@ -257,6 +274,17 @@ pub async fn run(cfg: &Config, session: &str, why: Why) -> Result<Done> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_summary_is_kept() {
+        for (answer, kept) in [
+            ("## State\nDone.\n", Some("## State\nDone.")),
+            ("Here it is:\n\n## State\nDone.", Some("## State\nDone.")),
+            ("I did not receive any text. Write ## State first.", None),
+            ("", None),
+        ] {
+            assert_eq!(summary(answer), kept);
+        }
+    }
     #[test]
     fn a_limit_ends_with_its_window() {
         let now = millis();
