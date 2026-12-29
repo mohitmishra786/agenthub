@@ -12,6 +12,7 @@ rusqlite = { workspace = true, features = ["blob"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+regex.workspace = true
 hub-schema.workspace = true
 memcage-microvm.workspace = true
 memcage-core.workspace = true

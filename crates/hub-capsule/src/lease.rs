@@ -3,7 +3,7 @@
 use crate::{Watch, denials};
 use anyhow::{Context, Result, ensure};
 use hub_schema::{Config, now};
-use hub_store::{Store, rusqlite::params};
+use hub_store::{Run, RunEnd, Store, rusqlite::params};
 use memcage_core::{
     CriticalPressureAction, HardLimitAction, LeaseEnd, LeaseHandle, MachineProfile, MemoryBudget,
     PressureLevel, WatchdogCallback,
@@ -26,7 +26,11 @@ use std::{
     os::fd::OwnedFd,
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -71,6 +75,11 @@ pub fn reconcile(home: &Path, store: &SqliteStore) -> Result<()> {
             }
         }
     }
+    // Whoever supervised these is gone too.
+    tx.execute(
+        "UPDATE runs SET ended=started,end='lost' WHERE end IS NULL AND id NOT IN (SELECT id FROM leases)",
+        [],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -115,6 +124,8 @@ pub struct Job {
     pub workdir: std::path::PathBuf,
     /// Folder that the command may change, around `workdir`.
     pub project: std::path::PathBuf,
+    /// How `ah telemetry` lists it, unless `kind` is empty.
+    pub run: Run,
 }
 impl Job {
     pub fn new(command: Command, label: &str, budget: MemoryBudget) -> Result<Self> {
@@ -128,6 +139,7 @@ impl Job {
             resources: Default::default(),
             workdir: std::env::current_dir()?,
             project: std::env::current_dir()?,
+            run: Run::default(),
         })
     }
     pub fn piped(self, cfg: &Config) -> Result<Lease> {
@@ -203,6 +215,9 @@ impl Job {
                 "INSERT INTO leases(id,pid,pgid,session) VALUES(?,?,?,?)",
                 params![id, handle.pid, handle.pgid, self.label],
             )?;
+            if !self.run.kind.is_empty() {
+                hub.run_started(&id, &self.run, budget.soft_limit_mb, budget.hard_limit_mb)?;
+            }
             let stdin = stdio
                 .stdin
                 .map(|pipe| pipe::Sender::from_owned_fd(pipe.into()))
@@ -211,7 +226,8 @@ impl Job {
                 .stdout
                 .map(|pipe| pipe::Receiver::from_owned_fd(pipe.into()))
                 .transpose()?;
-            let supervisor = supervise(group, budget, watch.clone())?;
+            let notices = Arc::new(Notices::default());
+            let supervisor = supervise(group, budget, watch.clone(), notices.clone())?;
             let signal = supervisor.stop_handle();
             let stop = Stop(Arc::new(move || signal.stop(SIGTERM)));
             if let Some(w) = &watch {
@@ -237,7 +253,23 @@ impl Job {
                         eprintln!("lease metadata cleanup failed: {e}");
                     }
                     let failure = launch.join().ok().and_then(Result::err);
+                    let peak = outcome.as_ref().ok().map(|o| o.peak_footprint_bytes >> 20);
                     let mut ended = finish(label, &program, outcome, failure, capsule);
+                    let saved = Store::open(&home).and_then(|s| {
+                        s.run_ended(
+                            &key,
+                            &RunEnd {
+                                peak_mb: peak,
+                                soft_limits: notices.soft.load(Relaxed),
+                                pressure_warnings: notices.pressure.load(Relaxed),
+                                end: ended.as_ref().map_or("failed", |e| end_name(e.end)),
+                                code: ended.as_ref().ok().and_then(|e| e.status.code()),
+                            },
+                        )
+                    });
+                    if let Err(e) = saved {
+                        eprintln!("the end of the run was not recorded: {e}");
+                    }
                     if let Ok(ended) = &mut ended
                         && ended.end == LeaseEnd::Exited
                         && !ended.status.success()
@@ -498,15 +530,59 @@ impl Drop for Lease {
     }
 }
 
-struct Browser;
-impl WatchdogCallback for Browser {
-    fn on_pressure(&self, _: PressureLevel) {}
-    fn on_soft_limit(&self, _: &LeaseHandle) {}
+/// What memcage reported about a lease.
+#[derive(Default)]
+struct Notices {
+    soft: AtomicU32,
+    pressure: AtomicU32,
+}
+/// Counts the notices and passes them on to the watch of an agent.
+struct Counter {
+    notices: Arc<Notices>,
+    watch: Option<Watch>,
+}
+impl WatchdogCallback for Counter {
+    fn on_pressure(&self, level: PressureLevel) {
+        if level != PressureLevel::Normal {
+            self.notices.pressure.fetch_add(1, Relaxed);
+        }
+        if let Some(w) = &self.watch {
+            w.on_pressure(level);
+        }
+    }
+    fn on_soft_limit(&self, lease: &LeaseHandle) {
+        self.notices.soft.fetch_add(1, Relaxed);
+        if let Some(w) = &self.watch {
+            w.on_soft_limit(lease);
+        }
+    }
+    fn on_idle_warning(&self, lease: &LeaseHandle, remaining: Duration) {
+        if let Some(w) = &self.watch {
+            w.on_idle_warning(lease, remaining);
+        }
+    }
+    fn on_ended(&self, lease: &LeaseHandle, end: LeaseEnd) {
+        if let Some(w) = &self.watch {
+            w.on_ended(lease, end);
+        }
+    }
+}
+/// Names the end of a run in the store.
+fn end_name(end: LeaseEnd) -> &'static str {
+    match end {
+        LeaseEnd::Exited => "exited",
+        LeaseEnd::HardLimit { .. } => "hard_limit",
+        LeaseEnd::CriticalPressure => "critical_pressure",
+        LeaseEnd::IdleTtl => "idle",
+        LeaseEnd::Requested { .. } => "stopped",
+        _ => "failed",
+    }
 }
 fn supervise(
     group: Group,
     budget: MemoryBudget,
     watch: Option<Watch>,
+    notices: Arc<Notices>,
 ) -> Result<Supervisor<Sensors>> {
     let config = SupervisorConfig {
         engine: EngineConfig {
@@ -516,10 +592,7 @@ fn supervise(
         },
         ..Default::default()
     };
-    let callback: Arc<dyn WatchdogCallback> = match watch {
-        Some(w) => Arc::new(w),
-        None => Arc::new(Browser),
-    };
+    let callback = Arc::new(Counter { notices, watch });
     Ok(Supervisor::new(group, budget, config, Sensors, callback)?.with_idle_warning(IDLE_WARNING))
 }
 

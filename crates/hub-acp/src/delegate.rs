@@ -137,11 +137,19 @@ async fn execute(cfg: &Config, v: &Value) -> Result<Value> {
     child_cfg.traceparent = Some(format!("00-{trace}-{span}-01"));
     let mut shell = Shell::new(child_cfg, h.clone());
     shell.wake(h.clone(), id)?;
+    let start = std::time::Instant::now();
     let result = shell
         .ask(&format!(
             "Mode {mode}. Carry out the capsule goal and summarize the result."
         ))
         .await;
+    Store::open(&cfg.home)?.timing(
+        "delegate",
+        &h.name,
+        Some(mode),
+        start.elapsed(),
+        result.is_ok(),
+    )?;
     if let Some(mut a) = shell.agent.take() {
         a.lease.stop().await?;
     }

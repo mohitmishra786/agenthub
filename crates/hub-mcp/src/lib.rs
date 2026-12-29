@@ -57,7 +57,7 @@ pub fn memory(cfg: &Config, root: &Path, name: &str, v: &Value) -> Result<Value>
     let str_arg = |key: &str| v[key].as_str().context("missing string argument");
     Ok(match name {
         "trace_for_files" => {
-            let repo = hub_trace::repo(root);
+            let root = root.to_str().context("the working folder is not UTF-8")?;
             let mut edges = vec![];
             for path in v["files"]
                 .as_array()
@@ -67,7 +67,7 @@ pub fn memory(cfg: &Config, root: &Path, name: &str, v: &Value) -> Result<Value>
             {
                 edges.extend(hub_trace::lookup(
                     &db,
-                    v["repo"].as_str().unwrap_or(&repo),
+                    v["repo"].as_str().unwrap_or(root),
                     path.as_str().context("path required")?,
                     v["start"].as_u64().unwrap_or(1).try_into()?,
                     v["end"].as_u64().unwrap_or(u32::MAX as u64).try_into()?,
@@ -215,11 +215,21 @@ fn hook(
     } else {
         serde_json::from_slice(input)?
     };
-    Ok(if gemini {
+    let answer = if gemini {
         hub_hook::gemini(&cfg.home, event, &input, root, scope)?.to_string()
     } else {
         hub_hook::plain(&cfg.home, event, &input, root, scope)?
-    })
+    };
+    if let (Some(session), Some((mode, profile))) = (input["session_id"].as_str(), &cfg.account) {
+        Store::open(&cfg.home)?.session_account(
+            &hub_redact::identity(session),
+            &cfg.harness,
+            *mode,
+            profile.as_deref(),
+            true,
+        )?;
+    }
+    Ok(answer)
 }
 #[cfg(test)]
 mod tests {

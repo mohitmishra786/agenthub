@@ -2,9 +2,11 @@
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+pub mod events;
 pub mod gemini;
 pub mod opencode;
 pub mod pruner;
+pub mod shell;
 pub mod shorten;
 pub mod snapshot;
 use hub_redact::Scrubbed;
@@ -36,19 +38,27 @@ fn session(v: &Value) -> String {
     .unwrap_or_default()
     .to_owned()
 }
+fn extract(h: HarnessKind, v: &Value) -> (String, &Value) {
+    let (mut id, usage) = match h {
+        HarnessKind::ClaudeCode => claude::extract(v),
+        HarnessKind::Codex => codex::extract(v),
+        HarnessKind::GeminiCli => gemini::extract(v),
+        HarnessKind::OpenCode => opencode::extract(v),
+    };
+    if id.is_empty() {
+        id = session(v)
+    }
+    (id, usage)
+}
+/// The session that a row names, or an empty string.
+pub fn session_of(h: HarnessKind, row: &Value) -> String {
+    extract(h, row).0
+}
 pub fn parse(h: HarnessKind, s: &Scrubbed) -> Usage {
     let Ok(v) = serde_json::from_slice::<Value>(s.as_bytes()) else {
         return Usage::default();
     };
-    let (mut u, usage) = match h {
-        HarnessKind::ClaudeCode => claude::extract(&v),
-        HarnessKind::Codex => codex::extract(&v),
-        HarnessKind::GeminiCli => gemini::extract(&v),
-        HarnessKind::OpenCode => opencode::extract(&v),
-    };
-    if u.is_empty() {
-        u = session(&v)
-    }
+    let (u, usage) = extract(h, &v);
     // Codex and Gemini include cached input. Claude and OpenCode report it apart.
     let (cached, reasoning) = match h {
         HarnessKind::ClaudeCode => (

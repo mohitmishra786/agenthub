@@ -4,6 +4,7 @@ mod doctor;
 mod gc;
 mod init;
 mod launch;
+mod telemetry;
 
 #[path = "../../../benches/suite.rs"]
 mod suite;
@@ -124,6 +125,20 @@ enum Command {
     },
     /// Show cross-harness statistics.
     Stats,
+    /// Summarize tools, tokens, caches, memory, hooks and delegations of the agents.
+    Telemetry {
+        #[arg(long, default_value_t = 7, value_name = "N")]
+        days: u32,
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the index of which sessions changed which files.
+    Trace {
+        #[command(subcommand)]
+        command: TraceCommand,
+    },
     /// Install a trusted local moli or chrome-headless-shell binary.
     Setup {
         name: String,
@@ -165,6 +180,17 @@ enum AuthCommand {
     Status {
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum TraceCommand {
+    /// Read the logs of all agents again. This fills the index and `telemetry` and
+    /// leaves archived records alone.
+    Rebuild {
+        /// Also include sessions of the last N days that are not in the archive.
+        #[arg(long, value_name = "N")]
+        days: Option<u32>,
     },
 }
 
@@ -312,7 +338,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 && cli.sandbox.is_none()
                 && cli.net.is_none()
                 && cli.profile.is_none()
-                && cli.auth.is_none()
+                && (cli.auth.is_none() || matches!(cmd, Some(Command::Telemetry { .. })))
                 && cli.max_budget_usd.is_none()
                 && cli.add_dir.is_empty()
                 && cli.allow_read.is_empty()
@@ -333,6 +359,7 @@ fn main() -> anyhow::Result<ExitCode> {
             .is_none_or(|image| !image.trim().is_empty() && !image.starts_with('-')),
         "invalid sandbox image"
     );
+    let auth = cli.auth.clone();
     let configured = || -> anyhow::Result<Config> {
         let mut cfg = Config::load()?;
         cfg.clone_workspace = cli.clone_workspace;
@@ -424,6 +451,33 @@ fn main() -> anyhow::Result<ExitCode> {
         Some(Command::Stats) => println!(
             "{}",
             serde_json::to_string_pretty(&hub_store::Store::open(&Config::load()?.home)?.stats()?)?
+        ),
+        Some(Command::Telemetry {
+            days,
+            harness,
+            json,
+        }) => {
+            let cfg = Config::load()?;
+            let auth = auth.map(|a| hub_schema::AuthMode::parse(&a)).transpose()?;
+            let report = telemetry::report(
+                &cfg,
+                &telemetry::Filter {
+                    days,
+                    harness,
+                    auth,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                telemetry::print(&report);
+            }
+        }
+        Some(Command::Trace {
+            command: TraceCommand::Rebuild { days },
+        }) => println!(
+            "{}",
+            serde_json::to_string_pretty(&hub_ingest::rebuild::run(&Config::load()?, days)?)?
         ),
         Some(Command::Handoff { goal, session }) => println!(
             "{}",

@@ -1,10 +1,15 @@
 //! Cache a bounded SessionStart table of contents outside the CLI startup path.
 use anyhow::{Context, Result};
+use hub_adapters::events::{self, Edit};
 use hub_redact::{clean, identity};
 use hub_schema::{AgentTraceEdge, cache_write, now, private_dir};
-use hub_store::{Store, rusqlite::params};
+use hub_store::{Store, millis, rusqlite::params};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 pub const TOC_TOKENS: usize = 300;
 /// Accept vendor spellings such as `SessionStart`, `session-start` and `AfterTool`.
 pub fn canonical(event: &str) -> Option<&'static str> {
@@ -50,36 +55,97 @@ pub fn session_start(home: &Path, root: &Path, scope: Scope) -> Result<String> {
         .read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
+/// Session starts must not wait for the database, so their times go to a small file.
+const STARTS: &str = "session-starts.log";
+fn note_start(home: &Path, elapsed: Duration) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let line = format!("{} {}\n", millis(), elapsed.as_micros());
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(home.join(STARTS));
+    // It is only a statistic, and without a store there is no folder for it.
+    if let Ok(mut file) = file {
+        if file.metadata().is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = file.set_len(0);
+        }
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+/// Times of session starts since `since`, in milliseconds.
+pub fn starts(home: &Path, since: i64) -> Vec<f64> {
+    let text = std::fs::read_to_string(home.join(STARTS)).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let (ts, micros) = line.split_once(' ')?;
+            (ts.parse::<i64>().ok()? >= since).then_some(micros.parse::<f64>().ok()? / 1000.0)
+        })
+        .collect()
+}
+/// Files that the event says were changed.
+fn edits(v: &Value, root: &Path) -> Result<Vec<Edit>> {
+    if let Some(file) = v["file_path"].as_str().filter(|f| !f.is_empty()) {
+        let lines = match (v["line_start"].as_u64(), v["line_end"].as_u64()) {
+            (Some(start), end) => {
+                Some((u32::try_from(start)?, u32::try_from(end.unwrap_or(start))?))
+            }
+            _ => None,
+        };
+        let path = root.join(file);
+        return Ok(vec![Edit { path, lines }]);
+    }
+    let cwd = v["cwd"].as_str().map_or(root, Path::new);
+    let known = events::claude_result(&v["tool_response"], Some(cwd));
+    if !known.is_empty() {
+        return Ok(known);
+    }
+    let tool = v["tool_name"].as_str().unwrap_or_default();
+    Ok(events::edits(tool, &v["tool_input"], Some(cwd)))
+}
 /// Record an event. Session starts only read, see `session_start`.
 fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<()> {
+    let start = Instant::now();
     let s = Store::open(home)?;
-    hub_trace::init(&s)?;
+    let result = store(&s, home, event, v, root);
+    s.timing("hook", event, None, start.elapsed(), result.is_ok())?;
+    result
+}
+fn store(s: &Store, home: &Path, event: &str, v: &Value, root: &Path) -> Result<()> {
     let project = hub_trace::repo(root);
     let id = identity(v["session_id"].as_str().context("session_id required")?);
-    let file = v["file_path"]
-        .as_str()
-        .or_else(|| v.pointer("/tool_input/file_path")?.as_str())
-        .unwrap_or("");
-    let path = Path::new(file)
-        .strip_prefix(root)
-        .unwrap_or(Path::new(file))
-        .to_string_lossy();
-    // Edges are tied to a revision. Outside a repository, or before its first
+    let edits = edits(v, root)?;
+    let path = edits.first().map_or(Path::new(""), |e| &e.path);
+    let path = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    // These edges are tied to a revision. Outside a repository, or before its first
     // commit, the session card is still useful.
-    if !file.is_empty()
-        && let Ok(vcs_rev) = hub_trace::revision(root)
-    {
-        let start = u32::try_from(v["line_start"].as_u64().unwrap_or(1))?;
+    let mut revisions = HashMap::new();
+    for edit in &edits {
+        let Some(place) = hub_trace::locate(&edit.path) else {
+            continue;
+        };
+        let Some(checkout) = place.checkout else {
+            continue;
+        };
+        let revision = revisions
+            .entry(checkout)
+            .or_insert_with_key(|dir| hub_trace::revision(dir).ok());
+        let Some(vcs_rev) = revision else {
+            continue;
+        };
+        let (line_start, line_end) = edit.lines.unwrap_or(hub_trace::WHOLE);
         hub_trace::record(
-            &s,
+            s,
             &AgentTraceEdge {
-                repo_id: project.clone(),
-                file_path: path.to_string(),
-                line_start: start,
-                line_end: u32::try_from(v["line_end"].as_u64().unwrap_or(start as u64))?,
-                vcs_rev,
+                repo_id: place.repo,
+                file_path: place.path,
+                line_start,
+                line_end,
+                vcs_rev: vcs_rev.clone(),
                 session_id: id.clone(),
             },
+            None,
+            Some(millis()),
         )?;
     }
     let summary = clean(&format!(
@@ -107,18 +173,18 @@ fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<()> {
         |r| r.get(0),
     )?;
     private_dir(&home.join("toc"))?;
-    let latest = hub_trace::cards(&s, Some(&project))?;
+    let latest = hub_trace::cards(s, Some(&project))?;
     cache_write(&toc(home, &project), latest.as_bytes())?;
-    cache_write(
-        &home.join("toc.txt"),
-        hub_trace::cards(&s, None)?.as_bytes(),
-    )
+    cache_write(&home.join("toc.txt"), hub_trace::cards(s, None)?.as_bytes())
 }
 /// The output of an event for harnesses that read plain text.
 pub fn plain(home: &Path, event: &str, v: &Value, root: &Path, scope: Scope) -> Result<String> {
     let event = canonical(event).context("unknown lifecycle event")?;
     if event == "SessionStart" {
-        return session_start(home, root, scope);
+        let start = Instant::now();
+        let text = session_start(home, root, scope)?;
+        note_start(home, start.elapsed());
+        return Ok(text);
     }
     handle(home, event, v, root)?;
     Ok(String::new())

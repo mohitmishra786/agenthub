@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 hub-schema.workspace = true
+hub-adapters.workspace = true
 hub-store.workspace = true
 hub-trace.workspace = true
 hub-redact.workspace = true

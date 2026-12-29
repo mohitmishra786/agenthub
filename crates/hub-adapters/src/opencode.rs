@@ -2,7 +2,10 @@ use anyhow::Result;
 
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::Value;
-use std::{io::BufReader, path::Path};
+use std::{
+    io::BufReader,
+    path::{Path, PathBuf},
+};
 pub fn extract(v: &Value) -> (String, &Value) {
     (
         super::session(&v["info"]),
@@ -19,7 +22,12 @@ const PARTS: usize = 1024 * 1024;
 
 /// Do not publish usage before an assistant response completes.
 pub enum Event {
-    Complete { text: String, truncated: bool },
+    Complete {
+        text: String,
+        truncated: bool,
+        /// Where the session runs.
+        folder: Option<PathBuf>,
+    },
     Pending,
     Skip,
 }
@@ -57,6 +65,21 @@ impl Snapshot {
             }
             Ok(plain)
         };
+        let mut folder = "NULL";
+        for (table, sql) in [
+            (
+                "session",
+                "(SELECT directory FROM session WHERE id=m.session_id)",
+            ),
+            (
+                "session_v2",
+                "(SELECT directory FROM session_v2 WHERE id=m.session_id)",
+            ),
+        ] {
+            if has(table, &["id", "directory"])? {
+                folder = sql;
+            }
+        }
         let data = format!("CASE WHEN octet_length(data)<{MAX_ROW} THEN data END");
         let text = "typeof(session_id)='text' AND typeof(data)='text' ORDER BY rowid LIMIT ?";
         let (layout, sql) = if has(
@@ -77,7 +100,7 @@ impl Snapshot {
             (
                 "session_message",
                 format!(
-                    "SELECT rowid,session_id,{data},type,time_updated,{parts}
+                    "SELECT rowid,session_id,{data},type,time_updated,{parts},{folder}
                      FROM session_message m WHERE rowid>? AND rowid<=? AND {text}"
                 ),
             )
@@ -92,7 +115,7 @@ impl Snapshot {
             (
                 "message",
                 format!(
-                    "SELECT rowid,session_id,{data},NULL,{timestamp},NULL FROM message WHERE rowid>? AND rowid<=? AND {text}"
+                    "SELECT rowid,session_id,{data},NULL,{timestamp},NULL,{folder} FROM message m WHERE rowid>? AND rowid<=? AND {text}"
                 ),
             )
         } else {
@@ -206,11 +229,13 @@ impl Snapshot {
                 data.insert("content".into(), parts.into());
             }
             data.insert("session_id".into(), session.into());
+            let folder: Option<String> = row.get(6).unwrap_or_default();
             visit(
                 id,
                 Event::Complete {
                     text: Value::Object(data).to_string(),
                     truncated,
+                    folder: folder.map(Into::into),
                 },
             )?;
             last = Some(id);

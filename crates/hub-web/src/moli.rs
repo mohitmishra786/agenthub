@@ -5,6 +5,7 @@ use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, Naviga
 use futures_util::{SinkExt, StreamExt};
 use hub_capsule::lease::{Job, Lease};
 use hub_schema::Config;
+use hub_store::Run;
 use memcage_core::MemoryBudget;
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -321,6 +322,11 @@ impl Worker {
         };
         let mut job = Job::new(cmd, "browser", MemoryBudget::with_hard_limit(mb, ttl))?;
         job.browser(&cfg, profile.path(), remote)?;
+        job.run = Run {
+            kind: "browser",
+            name: format!("{mode:?}").to_lowercase(),
+            ..Default::default()
+        };
         let mut lease = job.piped(&cfg)?;
         if let Some(mut out) = lease.stdout.take() {
             tokio::spawn(async move {

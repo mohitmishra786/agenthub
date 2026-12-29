@@ -103,6 +103,26 @@ impl Engine {
         self.slot.lock().await.close().await
     }
     pub async fn call(&self, name: &str, v: &Value) -> Result<Value> {
+        let start = Instant::now();
+        let result = self.run(name, v).await;
+        let elapsed = start.elapsed();
+        let mut tier = result
+            .as_ref()
+            .ok()
+            .and_then(|v| Some(v["tier"].as_str()?.to_lowercase()));
+        if tier.is_none() && name.starts_with("ui_") {
+            let slot = self.slot.lock().await;
+            tier = slot
+                .worker
+                .as_ref()
+                .map(|w| format!("{:?}", w.mode).to_lowercase());
+        }
+        // A statistic is no reason to lose the answer.
+        let _ = Store::open(&self.cfg.home)
+            .and_then(|s| s.timing("web", name, tier.as_deref(), elapsed, result.is_ok()));
+        result
+    }
+    async fn run(&self, name: &str, v: &Value) -> Result<Value> {
         if name == "web_search" {
             return search::search(&self.cfg, v["query"].as_str().context("query required")?).await;
         }

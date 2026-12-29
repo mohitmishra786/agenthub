@@ -392,3 +392,71 @@ fn agents_share_the_machine() -> Result<()> {
     drop(h.dir);
     Ok(())
 }
+#[test]
+fn telemetry_names_the_account_and_memory_of_a_run() -> Result<()> {
+    let h = Home::new()?;
+    h.config("[auth.profiles.work]\nkey_env = \"WORK_KEY\"\n")?;
+    // One session is known from a hook, and one only from its log.
+    let time = "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)";
+    let row = |id: &str, dir: &str| {
+        format!(
+            "{{\\\"sessionId\\\":\\\"{id}\\\",\\\"timestamp\\\":\\\"{time}\\\",\\\"cwd\\\":\\\"$PWD\\\",{dir}}}"
+        )
+    };
+    let usage = "\\\"message\\\":{\\\"id\\\":\\\"m1\\\",\\\"model\\\":\\\"model-a\\\",\\\"usage\\\":{\\\"input_tokens\\\":3}},\\\"type\\\":\\\"assistant\\\"";
+    let head = "\\\"directories\\\":[\\\"$PWD\\\"]";
+    let message = "\\\"id\\\":\\\"g1\\\",\\\"type\\\":\\\"gemini\\\",\\\"model\\\":\\\"model-d\\\",\\\"tokens\\\":{\\\"input\\\":5}";
+    h.tool(
+        "claude",
+        &format!(
+            "echo '{{\"session_id\":\"s1\",\"tool_name\":\"Edit\"}}' | \"$HUB\" hook PostToolUse || exit 9\n\
+             mkdir -p ~/.claude/projects/p && echo \"{}\" > ~/.claude/projects/p/s1.jsonl\nsleep 2",
+            row("s1", usage)
+        ),
+    )?;
+    h.tool(
+        "gemini",
+        &format!(
+            "mkdir -p ~/.gemini/tmp/p/chats\nsleep 1\n(echo \"{}\"; echo \"{}\") > ~/.gemini/tmp/p/chats/session-1.jsonl\nexit 3",
+            row("g1", head),
+            row("g1", message)
+        ),
+    )?;
+    for name in [".claude", ".gemini"] {
+        fs::create_dir_all(h.path.join(name))?;
+    }
+    for (name, code) in [("claude", 0), ("gemini", 3)] {
+        let out = h
+            .ah(&["--profile", "work", name])
+            .env("WORK_KEY", "sk-ant-dummy-key-for-tests")
+            .output()?;
+        assert_eq!(out.status.code(), Some(code), "{:?}", text(&out));
+    }
+    let out = h.ah(&["daemon", "--once"]).output()?;
+    ensure!(out.status.success(), "{:?}", text(&out));
+    let out = h.ah(&["telemetry", "--json", "--auth", "api"]).output()?;
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    for list in ["models", "memory"] {
+        let mut found: Vec<_> = v[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let text = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
+                [text("harness"), text("auth_mode"), text("profile")]
+            })
+            .collect();
+        found.sort();
+        let expected =
+            ["claude", "gemini"].map(|n| [n.into(), "api_key".into(), "work".to_owned()]);
+        assert_eq!(found, expected, "{list}: {v:#}");
+    }
+    let claude = &v["memory"][0];
+    assert!(claude["peak_mb"].as_i64().unwrap() >= 1, "{claude}");
+    assert_eq!(
+        (&claude["limit_mb"], &claude["running"]),
+        (&json!(3072), &json!(0))
+    );
+    assert_eq!(v["memory"][1]["failed_exits"], 1);
+    Ok(())
+}

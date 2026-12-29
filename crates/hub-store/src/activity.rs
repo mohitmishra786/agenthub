@@ -69,7 +69,8 @@ pub(super) fn advance(
         && let Some((line, session)) = position
     {
         tx.execute(
-            "INSERT OR REPLACE INTO log_positions(source,line,session) VALUES(?,?,?)",
+            "INSERT INTO log_positions(source,line,session) VALUES(?,?,?)
+             ON CONFLICT(source) DO UPDATE SET line=excluded.line, session=excluded.session",
             params![source, line, session],
         )?;
     }

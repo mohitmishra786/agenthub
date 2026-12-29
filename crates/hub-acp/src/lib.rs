@@ -60,6 +60,7 @@ fn job(
         inner.reach = Some(preset::network(cfg, h)?.to_string());
     }
     inner.harness.clone_from(&h.name);
+    inner.account = Some((account.mode, account.profile.clone()));
     // A guest has no access to sockets of the host.
     let relay = match cfg.sandbox {
         None => Some(Relay::open(&inner)?),

@@ -47,7 +47,6 @@ pub fn snapshot(
     goal: &str,
     partial: bool,
 ) -> Result<String> {
-    hub_trace::init(s)?;
     let diff = match hub_trace::diff(root) {
         Ok(v) => v,
         Err(_) if partial => String::new(),

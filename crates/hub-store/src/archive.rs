@@ -265,6 +265,9 @@ impl Store {
         )?;
         tx.execute("DELETE FROM records WHERE ts<?", [cutoff])?;
         tx.execute("DELETE FROM cache WHERE expires<=?", [now()])?;
+        if days.is_some() {
+            facts::expire(&tx, cutoff)?;
+        }
         for row in tx
             .prepare("SELECT blob FROM records UNION SELECT blob FROM cache")?
             .query_map([], |r| r.get::<_, String>(0))?

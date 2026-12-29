@@ -1,4 +1,4 @@
-use crate::history;
+use crate::{facts::Recorder, history};
 use anyhow::{Result, ensure};
 use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner, shorten, usage_key};
 use hub_redact::{clean, identity, scrub};
@@ -103,7 +103,7 @@ pub fn pass(
     }
     failed.map(|()| done)
 }
-fn collect(
+pub(crate) fn collect(
     kind: HarnessKind,
     path: &Path,
     cfg: &Config,
@@ -131,6 +131,7 @@ struct Log<'a> {
     session: String,
     parent: Option<String>,
     line: i64,
+    facts: Recorder<'a>,
 }
 impl Log<'_> {
     fn invalid(&self, off: i64, class: &str) -> Result<()> {
@@ -166,8 +167,8 @@ impl Log<'_> {
         // Redaction masks random-looking IDs, so read them from the original row.
         // Only hashes of these IDs are stored.
         let mut usage = None;
+        let raw: Value = serde_json::from_str(text)?;
         if u.input > 0 || u.output > 0 || self.kind == HarnessKind::OpenCode {
-            let raw: Value = serde_json::from_str(text)?;
             if self.kind == HarnessKind::OpenCode
                 && let Some(id) = raw["session_id"].as_str()
             {
@@ -212,7 +213,23 @@ impl Log<'_> {
                 state: turn.1,
                 usage_key: usage.as_deref(),
             },
-        )
+        )?;
+        self.facts.row(&self.session, &raw)
+    }
+    /// Keeps the folder and the model for the next rows of this log.
+    fn remember(&self) -> Result<()> {
+        // A folder that has to be redacted is not worth keeping.
+        let context = &self.facts.context;
+        let cwd = context.cwd.as_ref().and_then(|c| c.to_str());
+        self.db.db.execute(
+            "UPDATE log_positions SET cwd=?,model=? WHERE source=?",
+            params![
+                cwd.filter(|c| clean(c) == *c),
+                clean(&context.model),
+                self.source
+            ],
+        )?;
+        Ok(())
     }
     fn opencode(&mut self, id: i64, value: opencode::Event) -> Result<()> {
         match value {
@@ -223,7 +240,12 @@ impl Log<'_> {
                     params![self.source, id],
                 )?;
             }
-            opencode::Event::Complete { text, truncated } => {
+            opencode::Event::Complete {
+                text,
+                truncated,
+                folder,
+            } => {
+                self.facts.context.cwd = folder;
                 self.ingest(id, &text, truncated)?;
                 self.db.db.execute(
                     "DELETE FROM opencode_pending WHERE source=? AND off=?",
@@ -284,14 +306,17 @@ impl Log<'_> {
 /// Longer records are shortened while they are read.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 #[derive(PartialEq)]
-enum Size {
+pub(crate) enum Size {
     Whole,
     Shortened,
     /// Too large, and no JSON that could be shortened.
     Rejected,
 }
 /// Reads one record with bounded memory. Never commits a partial tail.
-fn read_complete(reader: &mut dyn BufRead, bytes: &mut Vec<u8>) -> Result<Option<(usize, Size)>> {
+pub(crate) fn read_complete(
+    reader: &mut dyn BufRead,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<(usize, Size)>> {
     bytes.clear();
     let n = reader.take(MAX_LINE as u64 + 1).read_until(b'\n', bytes)?;
     if bytes.ends_with(b"\n") {
@@ -336,6 +361,24 @@ fn database_stamp(path: &Path) -> Result<String> {
         ));
     }
     Ok(hash(stamp.as_bytes()))
+}
+
+/// Reads the folder and the model from the part of a rollout that an older version
+/// archived, because the later rows do not repeat them.
+fn recall(old: &mut dyn Read, facts: &mut Recorder) -> Result<()> {
+    let mut reader = BufReader::new(old);
+    let mut bytes = vec![];
+    while let Some((_, size)) = read_complete(&mut reader, &mut bytes)? {
+        let head = &bytes[..bytes.len().min(256)];
+        let names = [&b"\"turn_context\""[..], b"\"session_meta\""];
+        if size != Size::Rejected
+            && names.iter().any(|n| head.windows(n.len()).any(|w| w == *n))
+            && let Ok(row) = serde_json::from_slice(&bytes)
+        {
+            hub_adapters::events::read(HarnessKind::Codex, &row, &mut facts.context);
+        }
+    }
+    Ok(())
 }
 
 /// Limits of one transaction, which blocks other writers while it is open.
@@ -428,7 +471,7 @@ fn tail_within(
                 params![source, boundary],
             )?;
             store.db.execute(
-                "INSERT OR IGNORE INTO log_positions VALUES(?,?,?)",
+                "INSERT OR IGNORE INTO log_positions(source,line,session) VALUES(?,?,?)",
                 params![source, lines, session],
             )?;
             Ok(())
@@ -438,13 +481,20 @@ fn tail_within(
     let position = store
         .db
         .query_row(
-            "SELECT line,session FROM log_positions WHERE source=?",
+            "SELECT line,session,cwd,model FROM log_positions WHERE source=?",
             [&source],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                let cwd: Option<String> = r.get(2)?;
+                let model: Option<String> = r.get(3)?;
+                Ok((r.get(0)?, r.get(1)?, cwd, model))
+            },
         )
         .optional()?;
-    let (line, prior) = if let Some(pos) = position {
-        pos
+    let mut facts = Recorder::new(store, h);
+    let (line, prior) = if let Some((line, session, cwd, model)) = position {
+        facts.context.cwd = cwd.map(Into::into);
+        facts.context.model = model.unwrap_or_default();
+        (line, session)
     } else {
         let prior = store
             .db
@@ -476,6 +526,7 @@ fn tail_within(
             None
         },
         line,
+        facts,
     };
     if let Some(snapshot) = snapshot {
         let initial =
@@ -524,9 +575,12 @@ fn tail_within(
                 )?;
                 offset = n;
             }
-            for (i, m) in messages.iter().enumerate().skip(offset as usize) {
-                log.ingest(i as i64 + 1, &m.to_string(), false)?;
-            }
+            store.batch(|| {
+                for (i, m) in messages.iter().enumerate().skip(offset as usize) {
+                    log.ingest(i as i64 + 1, &m.to_string(), false)?;
+                }
+                Ok(())
+            })?;
         }
         return Ok(true);
     }
@@ -536,6 +590,10 @@ fn tail_within(
         Box::new(data)
     } else {
         ensure!(meta.len() >= offset as u64, "log truncated");
+        if h == HarnessKind::Codex && offset > 0 && log.facts.context.cwd.is_none() {
+            file.rewind()?;
+            recall(&mut file.by_ref().take(offset as u64), &mut log.facts)?;
+        }
         file.seek(SeekFrom::Start(offset as u64))?;
         Box::new(BufReader::new(file))
     };
@@ -546,6 +604,7 @@ fn tail_within(
             let start = Instant::now();
             for _ in 0..BATCH_RECORDS {
                 let Some((n, size)) = read_complete(&mut reader, &mut bytes)? else {
+                    log.remember()?;
                     return Ok(false);
                 };
                 offset += n as i64;
@@ -562,6 +621,7 @@ fn tail_within(
                     break;
                 }
             }
+            log.remember()?;
             Ok(true)
         })?;
         if bytes.capacity() > 64 * 1024 {

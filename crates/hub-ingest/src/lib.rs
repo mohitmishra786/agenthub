@@ -25,7 +25,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+mod facts;
 mod history;
+pub mod rebuild;
 pub mod tail;
 mod usage;
 /// Telemetry is only ever received from this machine.
@@ -76,6 +78,7 @@ fn persist(store: &Store, b: &Batch) -> StatusCode {
     // In one transaction, so that a request that fails is counted when it is repeated.
     let result = store.batch(|| {
         let usage = usage::count(store, &v)?;
+        facts::telemetry(store, &v)?;
         store.append(Record {
             source: &source,
             offset: store.checkpoint(&source)? + 1,
@@ -357,6 +360,68 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn telemetry_adds_accounts_and_exact_times() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let list = |values: &[(&str, &str)]| -> Value {
+            let one =
+                |(k, v): &(&str, &str)| serde_json::json!({"key":k,"value":{"stringValue":v}});
+            values.iter().map(one).collect()
+        };
+        let resource = list(&[
+            ("service.name", "claude-code"),
+            ("agenthub.auth_mode", "api_key"),
+            ("agenthub.profile", "work"),
+        ]);
+        let logs = serde_json::json!({"resourceLogs":[{"resource":{"attributes":resource},"scopeLogs":[{"logRecords":[
+            {"timeUnixNano":"1","attributes":list(&[("event.name","tool_result"),("session.id","s1"),("tool_name","Bash"),
+                ("tool_use_id","toolu_1"),("duration_ms","120"),("success","true")])},
+            {"timeUnixNano":"2","attributes":list(&[("event.name","hook_execution_complete"),("session.id","s1"),
+                ("hook_event","PostToolUse"),("total_duration_ms","30")])}]}]}]});
+        let metrics = serde_json::json!({"resourceMetrics":[{"resource":{"attributes":resource},"scopeMetrics":[{"metrics":[
+            {"name":"claude_code.token.usage","sum":{"dataPoints":[{"asDouble":5.0,"attributes":list(&[("session.id","s2")])}]}}]}]}]});
+        let path = dir.path().join("a.jsonl");
+        // The log also measures the wait for a permission, and names another account.
+        let rows = [
+            r#"{"type":"api-request-route","sessionId":"s1","credential":"login"}"#,
+            r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-12-29T00:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","sessionId":"s1","timestamp":"2026-12-29T00:01:00.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1"}]}}"#,
+        ];
+        std::fs::write(&path, rows.join("\n") + "\n")?;
+        for _ in 0..2 {
+            send(&store, "logs", &logs);
+            send(&store, "metrics", &metrics);
+            tail::tail(
+                &store,
+                hub_schema::HarnessKind::ClaudeCode,
+                &path,
+                false,
+                false,
+            )?;
+        }
+        let calls: (i64, i64, bool) =
+            store
+                .db
+                .query_row("SELECT count(*),max(ms),max(ok) FROM tool_calls", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        assert_eq!(calls, (1, 120, true));
+        let hooks: (i64, f64) = store.db.query_row(
+            "SELECT count(*),max(ms) FROM timings WHERE kind='harness_hook'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(hooks, (1, 30.0));
+        let accounts: String = store.db.query_row(
+            "SELECT group_concat(session||auth_mode||profile) FROM session_info ORDER BY session",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(accounts, "s1api_keywork,s2api_keywork");
+        assert_eq!(totals(&store)?, [0; 4]);
+        Ok(())
+    }
+    #[test]
     fn harness_names_are_recognized() {
         for (name, known) in [
             ("claude-code", true),
@@ -367,7 +432,7 @@ mod tests {
             ("my-codex", false),
         ] {
             assert_eq!(
-                usage::is_harness(&span(name, "1")["resourceSpans"][0]["resource"]),
+                usage::harness(&span(name, "1")["resourceSpans"][0]["resource"]).is_some(),
                 known,
                 "{name}"
             );

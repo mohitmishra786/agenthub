@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hub_schema::Config;
+use hub_store::Run;
 use memcage_cache::mount::{CacheLease, CacheRoot};
 use memcage_core::{NetworkMode, SandboxProfile, SandboxSpec, SandboxTier};
 use memcage_lease::store::{Scratch, StateDir};
@@ -135,6 +136,13 @@ fn tagged(policy: &str, id: &str) -> String {
 impl Job {
     pub fn harness(&mut self, cfg: &Config, launch: &Launch) -> Result<()> {
         self.resources.slot = Some(lease::slot(cfg)?);
+        self.run = Run {
+            kind: "agent",
+            name: launch.harness.name.clone(),
+            project: Some(hub_trace::repo(&self.workdir)),
+            account: Some((launch.account.mode, launch.account.profile.clone())),
+            depth: cfg.depth,
+        };
         lease::warn_about_memory(cfg);
         if cfg.unconfined {
             ensure!(

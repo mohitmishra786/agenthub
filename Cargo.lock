@@ -1496,6 +1496,7 @@ dependencies = [
  "hub-schema",
  "memcage-core",
  "memcage-microvm",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1563,6 +1564,7 @@ name = "hub-hook"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "hub-adapters",
  "hub-redact",
  "hub-schema",
  "hub-store",
@@ -1581,6 +1583,7 @@ dependencies = [
  "hub-redact",
  "hub-schema",
  "hub-store",
+ "hub-trace",
  "opentelemetry-proto",
  "prost",
  "rusqlite",

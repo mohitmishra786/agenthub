@@ -2,6 +2,8 @@
 //! so their telemetry is only observed, whichever arrives first. For every other
 //! service this is the only source.
 use anyhow::Result;
+use hub_adapters::discovery;
+use hub_schema::HarnessKind;
 use hub_store::{Store, hash};
 use serde_json::Value;
 
@@ -59,22 +61,18 @@ fn tokens(v: &Value, harness: bool, sum: &mut Tokens) {
         _ => {}
     }
 }
-/// Whether a service writes logs that the hub reads.
-pub(crate) fn is_harness(resource: &Value) -> bool {
+/// The harness that a service is, if the hub reads its logs.
+pub(crate) fn harness(resource: &Value) -> Option<HarnessKind> {
     let name = resource["attributes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|a| a["key"] == "service.name")
-        .and_then(|a| a["value"]["stringValue"].as_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    ["claude", "codex", "gemini", "opencode"]
+        .as_array()?
         .iter()
-        .any(|harness| {
-            name.strip_prefix(harness)
-                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-        })
+        .find(|a| a["key"] == "service.name")?["value"]["stringValue"]
+        .as_str()?
+        .to_ascii_lowercase();
+    discovery::HARNESSES.into_iter().find(|kind| {
+        name.strip_prefix(kind.name())
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    })
 }
 /// Counts each span and each log record once, also when an exporter repeats it. A
 /// log record that belongs to a span describes the same request. Metrics are running
@@ -86,7 +84,7 @@ pub fn count(store: &Store, envelope: &Value) -> Result<Usage> {
         ("resourceLogs", "scopeLogs", "logRecords"),
     ] {
         for resource in envelope[resources].as_array().into_iter().flatten() {
-            let harness = is_harness(&resource["resource"]);
+            let harness = harness(&resource["resource"]).is_some();
             for scope in resource[scopes].as_array().into_iter().flatten() {
                 for item in scope[items].as_array().into_iter().flatten() {
                     let mut sum = (0, 0);

@@ -4,6 +4,8 @@ pub use activity::Activity;
 mod archive;
 pub use archive::Upkeep;
 mod excerpt;
+mod facts;
+pub use facts::{ModelUsage, Run, RunEnd, ToolCall, millis};
 mod pack;
 mod search;
 mod space;
@@ -78,7 +80,7 @@ fn lock_file(path: &Path) -> Result<fs::File> {
         .open(path)?)
 }
 /// Version of the database layout.
-const VERSION: i64 = 8;
+const VERSION: i64 = 9;
 /// Waits a moment for other programs to close the store.
 fn alone(maintenance: &fs::File) -> Result<()> {
     let start = std::time::Instant::now();
@@ -150,6 +152,9 @@ impl Store {
         }
         if version < 8 {
             db.execute_batch(include_str!("v8.sql"))?;
+        }
+        if version < 9 {
+            db.execute_batch(include_str!("v9.sql"))?;
         }
         maintenance.lock_shared()?;
         Ok(Self {
@@ -338,7 +343,10 @@ impl Store {
 }
 /// Turns a database without packed blobs back into one of version 7.
 #[cfg(test)]
-const UNDO_V8: &str = "DROP TABLE pack_frames; DROP TABLE packed; DROP TABLE pack_cursor;
+const UNDO_V8: &str = "DROP TABLE tool_calls; DROP TABLE model_usage; DROP TABLE session_info;
+    DROP TABLE runs; DROP TABLE timings; DROP TABLE edges;
+    ALTER TABLE log_positions DROP COLUMN cwd; ALTER TABLE log_positions DROP COLUMN model;
+    DROP TABLE pack_frames; DROP TABLE packed; DROP TABLE pack_cursor;
     ALTER TABLE records DROP COLUMN truncated; ALTER TABLE records DROP COLUMN observed_in;
     ALTER TABLE records DROP COLUMN observed_out; ALTER TABLE cards DROP COLUMN project;
     PRAGMA user_version=7;";

@@ -197,6 +197,9 @@ pub struct Config {
     /// Network access of the agent on whose behalf this process acts.
     #[serde(skip)]
     pub reach: Option<String>,
+    /// Account and profile of that agent.
+    #[serde(skip)]
+    pub account: Option<(AuthMode, Option<String>)>,
     pub harness_profile: String,
     pub harness_network: Option<String>,
     pub browser_network: String,
@@ -250,6 +253,7 @@ impl Default for Config {
             read_only: false,
             unattended: false,
             reach: None,
+            account: None,
             harness_profile: "workspace".into(),
             harness_network: None,
             browser_network: "localhost".into(),

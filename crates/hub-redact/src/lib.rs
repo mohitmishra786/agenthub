@@ -27,16 +27,180 @@ static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     r"(?i)(?:\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza|eyJ)|(?:api[_-]?key|password|secret|token|[?&]key)=)"
 ).unwrap()
 });
+/// An assignment of a plain number, such as `max_tokens=4096` or `"input_tokens": 12`.
+static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)^([\w.-]+)["']?\s*[:=]\s*["']?\d[\d_.]{0,15}(?:ms|[skm%])?["')\]}.]*$"#)
+        .unwrap()
+});
 fn looks_random(s: &str) -> bool {
     let bytes = s.as_bytes();
     // Bare object IDs and normal source identifiers are common in build logs.
-    if bytes.iter().all(u8::is_ascii_hexdigit)
-        || !bytes.iter().any(u8::is_ascii_digit)
-            && bytes.iter().all(|b| b.is_ascii_alphabetic() || *b == b'_')
-    {
+    if bytes.iter().all(u8::is_ascii_hexdigit) {
         return false;
     }
-    entropy(bytes) >= 4.1
+    let name = !bytes.iter().any(u8::is_ascii_digit)
+        && bytes.iter().all(|b| b.is_ascii_alphabetic() || *b == b'_');
+    if name && changes(s) <= 1 + s.len() / 5 && strange_pairs(s) <= 1 + s.len() / 4 {
+        return false;
+    }
+    // Few different characters lower the entropy of a random token, but they still mix.
+    let id = bytes.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-');
+    entropy(bytes) >= 4.1 || !id && changes(s) > 2 + s.len() / 3
+}
+/// Whether text with slashes reads like a path, or wrapped text like lines of names. Names change between lowercase,
+/// uppercase and digits about once in ten characters, and random text at every second
+/// one. This holds for each part too, so a token at the end of a long path stands out.
+fn is_path(s: &str) -> bool {
+    if !s.contains(['/', '\n']) || s.contains(['+', '=']) {
+        return false;
+    }
+    let mut parts = vec![];
+    for part in s.split(['/', '\n']) {
+        let letters = part.bytes().filter(u8::is_ascii_alphanumeric).count();
+        let id = letters >= 16
+            && part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'));
+        if id {
+            // A commit or a UUID, which is no secret on its own either.
+            parts.push((part.len(), 0, 0));
+            continue;
+        }
+        let (changes, pairs) = (changes(part), strange_pairs(part));
+        let random = changes > 1 + letters / 6 || pairs > 1 + letters / 5;
+        if letters >= 12 && random || consonants(part) >= 7 {
+            return false;
+        }
+        parts.push((part.len(), changes, pairs));
+    }
+    // Ordinary folders around a secret must not hide it, so look at every stretch.
+    let odd = |(len, changes, pairs): (usize, usize, usize)| {
+        len >= 24 && (changes > 1 + len / 8 || pairs > 1 + len / 8)
+    };
+    let all = parts
+        .iter()
+        .fold((0, 0, 0), |a, p| (a.0 + p.0 + 1, a.1 + p.1, a.2 + p.2));
+    if all.1 > 1 + all.0 / 8 || all.2 > 1 + all.0 / 8 {
+        return false;
+    }
+    (0..parts.len()).all(|start| {
+        let mut sum = (0, 0, 0);
+        parts[start..].iter().take(24).all(|p| {
+            sum = (sum.0 + p.0 + 1, sum.1 + p.1, sum.2 + p.2);
+            !odd(sum)
+        })
+    })
+}
+/// Changes of the kind of character, apart from the one after a capital letter.
+fn changes(part: &str) -> usize {
+    let kind = |b: u8| match b {
+        b'a'..=b'z' => 1,
+        b'A'..=b'Z' => 2,
+        b'0'..=b'9' => 3,
+        _ => 0,
+    };
+    let bytes = part.as_bytes();
+    (1..bytes.len())
+        .filter(|&i| {
+            let (a, b) = (kind(bytes[i - 1]), kind(bytes[i]));
+            let word = a == 2 && b == 1 && (i < 2 || kind(bytes[i - 2]) != 2);
+            a != 0 && b != 0 && a != b && !word
+        })
+        .count()
+}
+/// Pairs of letters that hardly occur in words and in the usual abbreviations. They
+/// are every third pair of random text.
+fn strange_pairs(part: &str) -> usize {
+    let usual = |first: u8| match first {
+        b'b' => "bdjlrst",
+        b'c' => "chklrst",
+        b'd' => "bdglmnrsw",
+        b'f' => "fglmrst",
+        b'g' => "ghlnrst",
+        b'h' => "lmnrst",
+        b'j' => "s",
+        b'k' => "glnstw",
+        b'l' => "bcdfgklmnpstv",
+        b'm' => "bdlmnpst",
+        b'n' => "bcdfghjklmnprstvw",
+        b'p' => "dhklnprstw",
+        b'q' => "l",
+        b'r' => "bcdfghklmnprstvw",
+        b's' => "bcdghklmnpqrstvw",
+        b't' => "bcdfghlmnprstwxz",
+        b'v' => "grs",
+        b'w' => "bdhklnrs",
+        b'x' => "cmptx",
+        b'z' => "hlsz",
+        _ => "bcdfghjklmnpqrstvwxz",
+    };
+    part.as_bytes()
+        .windows(2)
+        .filter(|w| w.iter().all(u8::is_ascii_alphabetic))
+        .map(|w| (w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase()))
+        .filter(|(a, b)| !b"aeiouy".contains(b) && !usual(*a).as_bytes().contains(b))
+        .count()
+}
+/// The longest run of lowercase letters that nobody can pronounce.
+fn consonants(part: &str) -> usize {
+    let (mut run, mut longest) = (0, 0);
+    for b in part.bytes() {
+        run = match b {
+            b'a' | b'e' | b'i' | b'o' | b'u' | b'y' => 0,
+            b'a'..=b'z' => run + 1,
+            _ => 0,
+        };
+        longest = longest.max(run);
+    }
+    longest
+}
+/// Names that count tokens of a model, or tell when one arrived.
+fn counts_tokens(name: &str) -> bool {
+    let name: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let secret = ["password", "passwd", "secret", "apikey", "credential"];
+    !secret.iter().any(|s| name.contains(s))
+        && ([
+            "tokens",
+            "firsttoken",
+            "lasttoken",
+            "pertoken",
+            "maxtoken",
+            "mintoken",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
+            || [
+                "tokencount",
+                "tokenusage",
+                "tokenlimit",
+                "tokenbudget",
+                "tokensper",
+                "tokensin",
+                "tokensout",
+                "tokensused",
+                "tokensleft",
+                "tokenstotal",
+            ]
+            .iter()
+            .any(|s| name.contains(s)))
+}
+/// A number of a counter or a time, also in the notation of OpenTelemetry.
+fn is_number(v: &Value) -> bool {
+    match v {
+        Value::Number(_) | Value::Null => true,
+        Value::Object(m) => {
+            m.len() == 1
+                && ["intValue", "doubleValue"]
+                    .iter()
+                    .filter_map(|k| m.get(*k))
+                    .any(|v| v.is_number() || v.as_str().is_some_and(|s| s.parse::<f64>().is_ok()))
+        }
+        _ => false,
+    }
 }
 #[derive(Default, Debug)]
 pub struct Scrubbed {
@@ -65,7 +229,9 @@ impl Scrubbed {
                     .trim_end()
                     .to_ascii_lowercase();
                 if PREFIX.is_match(&joined)
-                    || (joined.len() >= 24 && looks_random(&joined))
+                    || (joined.len() >= 24
+                        && looks_random(&joined)
+                        && !is_path(c[0].replace([' ', '\t', '\r', '│', '┃'], "").as_str()))
                     || [
                         "bearer",
                         "authorization:",
@@ -95,7 +261,13 @@ impl Scrubbed {
         for (name, r) in RULES.iter() {
             out = r
                 .replace_all(&out, |c: &Captures| {
-                    if *name == "entropy" && !looks_random(&c[0]) {
+                    let count = || COUNT.captures(&c[0]).is_some_and(|n| counts_tokens(&n[1]));
+                    let harmless = match *name {
+                        "entropy" => !looks_random(&c[0]) || is_path(&c[0]) || count(),
+                        "assignment" => count(),
+                        _ => false,
+                    };
+                    if harmless {
                         return c[0].to_string();
                     }
                     *self.hits.entry(name).or_default() += 1;
@@ -113,8 +285,13 @@ impl Scrubbed {
                         .and_then(Value::as_str)
                         .is_some_and(|s| KEY.is_match(s))
                 });
+                let counter = ["key", "name"]
+                    .iter()
+                    .any(|k| m.get(*k).and_then(Value::as_str).is_some_and(counts_tokens));
                 for (key, mut val) in std::mem::take(m) {
-                    if KEY.is_match(&key) || (sensitive && key == "value") {
+                    let count =
+                        is_number(&val) && (counts_tokens(&key) || counter && key == "value");
+                    if !count && (KEY.is_match(&key) || (sensitive && key == "value")) {
                         *self.hits.entry("field").or_default() += 1;
                         val = Value::from(MASK)
                     } else {
