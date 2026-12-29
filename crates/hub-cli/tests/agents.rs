@@ -308,10 +308,14 @@ fn agents_reach_the_hub_only_through_the_relay() -> Result<()> {
     assert_eq!(capsules, 1);
     // Nothing stays behind, and a wrong token gets no answer.
     let left = |pid: u32| {
-        fs::read_dir("/private/tmp").unwrap().flatten().any(|e| {
+        let own = fs::read_dir("/private/tmp").unwrap().flatten().find(|e| {
             e.file_name()
                 .to_string_lossy()
                 .starts_with(&format!("ah-{pid}-"))
+        });
+        own.is_some_and(|e| {
+            assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            true
         })
     };
     h.tool("codex", "echo \"$AGENTHUB_RELAY\"; sleep 3")?;
@@ -460,6 +464,18 @@ fn telemetry_names_the_account_and_memory_of_a_run() -> Result<()> {
     assert_eq!(v["memory"][1]["failed_exits"], 1);
     Ok(())
 }
+/// Ends programs that a failed test leaves behind.
+struct Cleanup(Vec<u32>);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = Command::new("/bin/kill")
+                .arg(pid.to_string())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
 /// The daemon, three agents with hooks and tools, a separate tool server and
 /// previews of the cleanup all use one store at the same time.
 #[test]
@@ -522,6 +538,8 @@ fn many_programs_share_one_store() -> Result<()> {
             .stderr(Stdio::piped())
             .spawn()?,
     );
+    let pids = running.iter().chain([&daemon]).map(|c| c.id());
+    let mut cleanup = Cleanup(pids.collect());
     let mut log = fs::File::create(logs.join("s.jsonl"))?;
     let mut lines = 0;
     let mut previews = 0;
@@ -531,17 +549,17 @@ fn many_programs_share_one_store() -> Result<()> {
             .iter_mut()
             .map(|c| c.try_wait())
             .collect::<Result<Vec<_>, _>>()?;
+        // The numbers of ended programs can belong to others now.
+        let left = running.iter().zip(&states).filter(|(_, s)| s.is_none());
+        let left = left.map(|(c, _)| c.id()).chain([daemon.id()]);
+        cleanup.0 = left.collect();
         if states.iter().all(Option::is_some) {
             break;
         }
         // The others would wait for an agent that did not start.
         let failed = states.iter().flatten().any(|s| !s.success());
         if failed || std::time::Instant::now() > end {
-            for child in running.iter_mut().chain([&mut daemon]) {
-                let _ = Command::new("/bin/kill")
-                    .arg(child.id().to_string())
-                    .status();
-            }
+            drop(cleanup);
             let outputs: Vec<_> = running
                 .into_iter()
                 .map(|c| c.wait_with_output().map(|o| text(&o).1))
@@ -577,18 +595,14 @@ fn many_programs_share_one_store() -> Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while count("SELECT count(*) FROM records WHERE origin='claude'")? < lines {
         if std::time::Instant::now() > deadline {
-            Command::new("/bin/kill")
-                .arg(daemon.id().to_string())
-                .status()?;
+            drop(cleanup);
             let out = daemon.wait_with_output()?;
             let found = store.stats()?;
             panic!("{lines} records expected: {found:#} {:?}", text(&out));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Command::new("/bin/kill")
-        .arg(daemon.id().to_string())
-        .status()?;
+    drop(cleanup);
     let mut errors = String::new();
     std::io::Read::read_to_string(daemon.stderr.as_mut().unwrap(), &mut errors)?;
     assert!(daemon.wait()?.success(), "{errors}");

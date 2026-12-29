@@ -5,9 +5,10 @@ use anyhow::{Context, Result, ensure};
 use hub_schema::Config;
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::Permissions,
     future::Future,
     io::{Read, Write},
-    os::unix::net::UnixStream as Socket,
+    os::unix::{fs::PermissionsExt, net::UnixStream as Socket},
     path::{Path, PathBuf},
     pin::Pin,
     sync::OnceLock,
@@ -64,6 +65,7 @@ impl Relay {
         sweep(base);
         let dir = tempfile::Builder::new()
             .prefix(&format!("ah-{}-", std::process::id()))
+            .permissions(Permissions::from_mode(0o700))
             .tempdir_in(base)?;
         let path = dir.path().join("s");
         let listener = UnixListener::bind(&path)?;

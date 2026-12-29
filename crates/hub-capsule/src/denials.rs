@@ -94,6 +94,8 @@ fn summarize(log: &str) -> Vec<String> {
             )
         } else if operation.starts_with("file-read-metadata")
             || target.ends_with("/.CFUserTextEncoding")
+            // Every use of the Keychain tries this and works without it.
+            || target.starts_with("/private/var/db/mds/")
         {
             continue;
         } else if operation.starts_with("process-exec") {
@@ -140,6 +142,7 @@ id
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: node(12) deny(1) mach-lookup com.apple.analyticsd
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: cat(12) deny(1) file-read-data /Users/me/.ssh/id
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: curl(12) deny(1) network-outbound *:443
+2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: security(12) deny(1) file-read-data /private/var/db/mds/messages/501/se_SecurityMessages
 ";
         let advice = summarize(log);
         assert_eq!(advice.len(), 3, "{advice:?}");
