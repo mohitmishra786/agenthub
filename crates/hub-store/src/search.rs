@@ -54,7 +54,7 @@ fn exact(body: &str, needle: &str) -> bool {
 pub struct Scope<'a> {
     /// `claude`, `codex`, `gemini`, `opencode`, `delegate` or `otlp`.
     pub origin: Option<&'a str>,
-    /// Identifier of the project that a session belongs to.
+    /// Identifier of the project that a session started in or changed files of.
     pub project: Option<&'a str>,
     /// Number of results, at most 100.
     pub limit: usize,
@@ -105,7 +105,8 @@ impl Store {
                WHERE (?4 IS NULL OR origin=?4 OR (?4='otlp' AND origin LIKE 'otlp/%'))
                  AND (?5 IS NULL OR session IN (
                    SELECT session FROM session_info WHERE project=?5
-                   UNION SELECT session FROM cards WHERE project=?5)))
+                   UNION SELECT session FROM cards WHERE project=?5
+                   UNION SELECT session FROM edges WHERE repo=?5)))
              SELECT session,origin,blob,ts FROM found
              ORDER BY exact DESC,otlp,
                row_number() OVER (PARTITION BY exact,origin ORDER BY (nth-1)/3,score,id),score,id
@@ -237,6 +238,12 @@ mod tests {
         };
         assert_eq!(find(project("p"))?, ["c", "o", "c"]);
         assert!(find(project("q"))?.is_empty());
+        // A session that started elsewhere and changed a file there.
+        db.db.execute(
+            "INSERT INTO edges VALUES('q','a.rs',1,2,'','other','claude',1)",
+            [],
+        )?;
+        assert_eq!(find(project("q"))?, ["other"]);
         Ok(())
     }
     #[test]

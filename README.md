@@ -202,7 +202,8 @@ runs the child, then resumes the parent with a scrubbed summary. Under `ah claud
 and in a standalone server, the child runs next to its caller.
 
 `search_sessions` accepts `origin` (`claude`, `codex`, `gemini`, `opencode`,
-`delegate` or `otlp`), `project` (a folder) and `limit` (20 by default, 100 at most).
+`delegate` or `otlp`), `project` (a folder, for sessions that started
+there or changed files in it) and `limit` (20 by default, 100 at most).
 Without `origin`, the agents take turns in the results.
 
 Ingest accepts OTLP HTTP JSON or Protobuf under `/v1/traces`, `/v1/logs` and
