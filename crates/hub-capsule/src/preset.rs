@@ -276,8 +276,7 @@ pub fn hosts(cfg: &Config, harness: &Harness, account: &Account) -> Vec<String> 
     };
     let mut all: Vec<String> = own.iter().chain(COMMON).map(|h| h.to_string()).collect();
     all.extend(account.base_url.as_deref().and_then(crate::egress::host_of));
-    all.extend(cfg.allow_hosts.iter().cloned());
-    all
+    hub_schema::egress::combine(all, &cfg.allow_hosts)
 }
 pub fn network(cfg: &Config, harness: &Harness) -> Result<Reach> {
     let own = cfg
@@ -330,6 +329,9 @@ pub fn describe(
         .collect::<Result<_>>()?;
     deny.push(resolve(&std::path::absolute(&cfg.home)?)?);
     deny.extend(a.deny);
+    // memcage opens the shared folder for temporary files to every agent.
+    let mut write = a.write;
+    write.push("/private/tmp".into());
     let list = |mut all: Vec<PathBuf>| {
         all.retain(|p| p.exists());
         all.sort();
@@ -338,7 +340,7 @@ pub fn describe(
     };
     Ok(serde_json::json!({
         "agent": harness.name,
-        "write": list(a.write),
+        "write": list(write),
         "read": list(a.read),
         "deny": list(deny),
         "network": reach.to_string(),

@@ -80,7 +80,15 @@ pub fn local(host: &str) -> bool {
 }
 /// Reports the first entry that nobody can understand.
 pub fn check(list: &[String]) -> Result<()> {
-    list.iter().try_for_each(|e| entry(e).map(|_| ()))
+    list.iter()
+        .try_for_each(|e| entry(e.strip_prefix('!').unwrap_or(e)).map(|_| ()))
+}
+/// Adds the entries of the user to the usual hosts. `!example.org` takes one away.
+pub fn combine(mut usual: Vec<String>, own: &[String]) -> Vec<String> {
+    let closed: Vec<_> = own.iter().filter_map(|e| e.strip_prefix('!')).collect();
+    usual.extend(own.iter().filter(|e| !e.starts_with('!')).cloned());
+    usual.retain(|e| !closed.iter().any(|c| c.eq_ignore_ascii_case(e)));
+    usual
 }
 pub fn permits(list: &[String], host: &str, port: u16) -> bool {
     let Some(host) = normal(host) else {
@@ -187,9 +195,14 @@ mod tests {
             assert!(!permits(&list, host, port), "{host}:{port}");
         }
         assert_eq!(local_ports(&list), [3000]);
+        let own = ["!github.com", "a.org"].map(String::from);
+        check(&own).unwrap();
+        let usual = ["github.com", "pypi.org"].map(String::from).to_vec();
+        assert_eq!(combine(usual, &own), ["pypi.org", "a.org"]);
         for bad in [
             "",
             "*",
+            "!",
             "*.org",
             "https://example.org",
             "a b",

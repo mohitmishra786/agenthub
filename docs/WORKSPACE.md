@@ -25,7 +25,7 @@ is a command:
 | `1` to `9`, `Tab` | Go to an agent by its number, or to the next one |
 | `v`, `s` | Open a pane on the right or below |
 | `z` | Show only this pane, or all again |
-| `h` | Hand the work over to another agent |
+| `h` | Export a handoff: copy, save, summarize, send or preview |
 | `r` | Continue in a new agent of the same kind |
 | `x` | End this agent |
 | `PgUp`, `PgDn` | Scroll |
@@ -87,17 +87,29 @@ Each agent shows its account (`sub` for a subscription, `api` for a key), its st
 the memory of all its processes. In a narrow terminal, the bar leaves out the less
 important parts. `!` means that an agent rang the bell while another one was selected.
 
-The state comes from the rhythm of the output and from the process. The workspace does
-not read what an agent writes. An agent that animates its start screen therefore shows
-as working for a moment.
+With a subscription, the bar shows how much of the 5-hour limit is used (`5h 62%`), and
+from 80% also the weekly limit and the context window. `limited` means that no requests
+are left.
+
+The state comes from the rhythm of the output and from the process. The workspace
+reads the screen only to find a message about a limit. An agent that animates its start
+screen therefore shows as working for a moment.
 
 ## Handing work over
 
-`/handoff codex Finish the parser` saves a capsule with the goal, the current diff and
-references to the latest records of the session. Without a goal, the capsule says whose
-work it continues.
+`Ctrl+\` `h` opens the export bar for the selected agent:
 
-- If Codex is not open, it starts with the instruction to read the capsule.
+```
+ [c] copy  [f] save file  [s] summarize  [t] send to pane  [p] preview  [Esc] cancel
+```
+
+When an agent reaches its limit, a handoff is saved at once and a line says
+`[codex rate-limited] Press Ctrl+\ h to export handoff`. No model is asked.
+[Handing work over](HANDOFF.md) describes the page, its files and optional summaries.
+
+`/handoff codex Finish the parser` sends the same page to another agent, with this goal.
+
+- If Codex is not open, it starts with the instruction to read it.
 - If it is open, the instruction appears in its input. Press Enter to send it.
 
 `/rotate` does the same with a new agent of the same kind and ends the old one. The

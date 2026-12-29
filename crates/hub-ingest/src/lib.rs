@@ -36,7 +36,7 @@ pub const fn otlp_address(port: u16) -> SocketAddrV4 {
 }
 /// Start of the name of folders where a model only summarizes another session. What
 /// happens there is no work of the user.
-pub const CHECKPOINTS: &str = "ah-checkpoint-";
+pub const CHECKPOINTS: &str = "agenthub-checkpoint-";
 /// Runs after each pass over the logs. Handoffs are in a crate that depends on this one.
 pub static AFTER: std::sync::OnceLock<fn(&Config) -> Result<()>> = std::sync::OnceLock::new();
 /// Time for each harness before the next one gets its turn.

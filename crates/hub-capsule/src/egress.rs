@@ -497,7 +497,14 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut s, _)) = server.accept().await {
                 let mut bytes = [0; 512];
-                let n = s.read(&mut bytes).await.unwrap();
+                // Closing with unread data would reset the connection.
+                let mut n = 0;
+                while !bytes[..n].ends_with(b"body") && !bytes[..n].ends_with(b"hello") {
+                    match s.read(&mut bytes[n..]).await.unwrap() {
+                        0 => break,
+                        more => n += more,
+                    }
+                }
                 s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
                 s.write_all(&bytes[..n]).await.unwrap();
             }

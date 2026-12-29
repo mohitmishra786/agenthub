@@ -1,10 +1,23 @@
 # agenthub
 
-Agenthub is a local-first Rust workspace for running Claude Code, Codex CLI,
-Gemini CLI and OpenCode on a 16 GB Apple Silicon Mac. It runs each agent in a
-sandbox with a chosen account, gives all of them one shared memory, ties session
-history to code revisions and uses a five-tier web/UI engine to avoid keeping a
-full browser resident.
+Agenthub runs Claude Code, Codex, OpenCode and Antigravity side by side on a 16 GB
+Apple Silicon Mac. It runs each agent in a sandbox with a chosen account, gives all of
+them one shared memory, hands work from one to the next without a model, and reads web
+pages without keeping a full browser resident.
+
+[![How agenthub works, in eight steps](docs/diagrams/02-high-level-overview.png)](docs/ARCHITECTURE.md)
+
+**Start with the [architecture](docs/ARCHITECTURE.md).** It begins with a one-minute
+overview and goes down to the threat model, recovery and measured budgets.
+
+| Page | For |
+| --- | --- |
+| [Architecture](docs/ARCHITECTURE.md) | How it works and why |
+| [Running agents](docs/RUNNING_AGENTS.md) | Accounts, sandbox, network, skills, telemetry |
+| [Workspace](docs/WORKSPACE.md) | Panes, keys and commands of `ah` |
+| [Handing work over](docs/HANDOFF.md) | `ah handoff`, limits and summaries |
+| [Web engine](docs/WEB.md) | Search, fetch and browsers |
+| [Roadmap and benchmarks](docs/ROADMAP_AND_BENCHMARKS.md) | Build order and performance targets |
 
 [memcage v0.1.1](https://github.com/mohitmishra786/memcage/tree/v0.1.1)
 supervises harnesses and ephemeral browsers. On macOS, Seatbelt controls
@@ -12,10 +25,6 @@ native access and a watchdog samples physical footprint and VM pressure
 every 250 ms. Linux keeps POSIX leases, crash recovery and cancellation.
 Linux native workloads lack filesystem, network and memory enforcement.
 Run trusted native code only there. Real browser launch requires macOS.
-
-Read the [architecture](docs/ARCHITECTURE.md) for the design and the
-[roadmap and benchmarks](docs/ROADMAP_AND_BENCHMARKS.md) for the build order,
-guardrails and performance targets.
 
 ## Install
 
@@ -59,6 +68,8 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | --- | --- |
 | `ah` | Open the workspace: `/claude`, `/codex` and others in panes, with handoff between them. |
 | `ah claude` | Run an agent: `claude`, `codex`, `opencode`, `gemini`, `antigravity` or one from `[harnesses]`. |
+| `ah handoff --copy` | Compile what the next agent needs to know, without a model. See [handing work over](docs/HANDOFF.md). |
+| `ah sandbox status` | Show the files and hosts that each agent can reach. `ah sandbox allow PATH` opens one. |
 | `ah auth status` | Show the account of each agent without keys. |
 | `ah skills list` | List the skills that each agent sees, and links that stay closed. |
 | `ah telemetry` | Summarize tools, tokens, caches, memory, hooks and delegations. |
@@ -73,7 +84,7 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
 | `hub stats` | Report usage, spans, dropped batches and logical vs allocated storage. |
 | `hub hook SessionStart` | Read a cached summary of the sessions in this repository or folder. Add `--all-projects` for all. PostToolUse and SessionEnd accept JSON on stdin. Kebab-case names such as `session-start` also work. |
-| `hub handoff "Fix the test" --session run1` | Persist a scrubbed handoff and print its ID. |
+| `ah read-blob ID` | Print an archived record that a handoff names. |
 | `hub attach --raw codex` | The same as `ah codex` on a terminal. |
 | `hub mcp` | Serve five memory tools, five web/UI tools and delegation over stdio. |
 | `hub export` | Stream NDJSON. Add `--include-blobs` to include scrubbed bodies. |
@@ -122,8 +133,9 @@ Agenthub never installs or starts a LaunchAgent.
 
 ### Running isolated workloads
 
-Run from a project directory. Agents have network access unless `--net deny` or
-`harness_network` says otherwise, and only their own folders of the home directory.
+Run from a project directory. Agents have network access unless `--net` or
+`harness_network` says otherwise, and `allowlist` opens [only listed
+hosts](docs/RUNNING_AGENTS.md#network). They have only their own folders of the home directory.
 Use absolute paths in `harness_read` and `harness_write` to grant specific
 tool directories to all agents. Build mode strips inherited credentials and limits
 networking to localhost by default.
@@ -174,7 +186,8 @@ harness_mb = 3072 # memory limit of each agent
 max_agents = 3
 max_delegate_depth = 1
 harness_profile = "workspace"
-# harness_network = "deny"
+# harness_network = "allowlist" # or "deny", "localhost"
+allow_hosts = [] # more hosts for the allowlist, "!github.com" closes a usual one
 sandbox_network = "deny"
 otlp_port = 4318 # 0 picks a free port
 browser_network = "localhost" # use "allow" for remote browser navigation
@@ -260,7 +273,9 @@ including `blobs/dicts`, when backing up or restoring.
 
 ### Storage and upgrades
 
-Version 0.4.0 uses the archive of 0.3.0 unchanged. Version 0.3.0 upgraded older
+Versions 0.4.0 and 0.5.0 use the archive of 0.3.0. Version 0.5.0 adds tables that 0.4.0
+ignores. Before going back to 0.4.0, remove `[handoff]` and `allow_hosts` from
+`config.toml`. Version 0.3.0 upgraded older
 archives to schema 9 on first open. **The upgrade
 is one-way: older versions cannot open the archive afterwards.** Before
 upgrading, stop the daemon and all `hub` sessions, copy the whole state
@@ -299,7 +314,7 @@ holds the archive maintenance lock through retention and vacuum.
 
 ## Workspace map
 
-The 12 libraries and one binary share a [workspace manifest](Cargo.toml).
+The 13 libraries and one binary share a [workspace manifest](Cargo.toml).
 The six runtime libraries come from the
 [`memcage` v0.1.1 tag](https://github.com/mohitmishra786/memcage/tree/v0.1.1).
 Cargo.lock pins the revision. The dependency runs one way. Isolation, process
@@ -313,8 +328,9 @@ leases and memory pressure supervision belong to memcage.
 | [hub-adapters](crates/hub-adapters) | Four vendor log parsers and safe post-archive pruning |
 | [hub-ingest](crates/hub-ingest) | Loopback OTLP receiver and incremental log tailer |
 | [hub-trace](crates/hub-trace) | Code anchors over colocated jj/Git and deterministic session cards |
-| [hub-capsule](crates/hub-capsule) | Handoff snapshots, hibernation, leases, isolation and watchdog callbacks |
-| [hub-acp](crates/hub-acp) | ACP multiplexer and wrapped PTY access |
+| [hub-capsule](crates/hub-capsule) | Hibernation, leases, isolation, network proxy and watchdog callbacks |
+| [hub-handoff](crates/hub-handoff) | Handoff packets, digests for summaries, files and clipboard |
+| [hub-acp](crates/hub-acp) | ACP multiplexer, wrapped PTY access, limits and summaries |
 | [hub-tui](crates/hub-tui) | Terminal workspace: panes, input, layout and drawing |
 | [hub-web](crates/hub-web) | Search, Rust fetch, Moli DOM, Moli layout and ephemeral Chrome |
 | [hub-mcp](crates/hub-mcp) | Stdio memory and handoff tools plus five web/UI tools |

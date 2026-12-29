@@ -1,372 +1,374 @@
-# System Architecture: `memcage` + `agenthub`
+# Architecture of agenthub
 
-A local-first, ultra-lean, two-repository Rust stack engineered for **16 GB Apple Silicon Macs**. It eliminates Docker Desktop, Playwright/Node bloat, and multi-agent RAM exhaustion while unifying Claude Code, Codex CLI, Gemini CLI, and OpenCode into a single terminal workflow.
+`agenthub` runs the official command lines of Claude Code, Codex, OpenCode and
+Antigravity side by side on one Mac. It puts each of them in a sandbox with a memory
+limit, keeps one private memory of all their sessions, and can hand the work of one
+agent to another at any moment, including after a usage limit. It contains no model
+client. All model calls are made by the vendors' own programs.
 
----
+Contents: [60 seconds](#in-60-seconds) |
+[High-level design](#high-level-design) |
+[Starting an agent](#starting-an-agent) |
+[Handoff engine](#handoff-engine) |
+[Storage and telemetry](#storage-and-telemetry) |
+[Web engine](#web-engine) |
+[Terminal workspace](#terminal-workspace) |
+[Threat model](#threat-model) |
+[Failures and recovery](#failures-and-recovery) |
+[Budgets](#budgets) |
+[Decisions](#decisions)
 
-## 1. Plain-English Mental Model
+## In 60 seconds
 
-Imagine running a high-speed workshop on a small desk (**16 GB unified RAM**) with four specialist contractors (**Claude Code, Codex, Gemini, OpenCode**). Running all four at once with separate browsers and bloated chat logs collapses the desk.
+![agenthub in eight numbered steps, from typing ah to the next agent](diagrams/02-high-level-overview.png)
 
-This system replaces that chaos with **two lean Rust assistants**:
+Think of a workshop with a small desk and four contractors who do not talk to each
+other. `agenthub` is the foreman.
 
-1. **`memcage` (Repo 1 — The Security Guard & Power Manager)**
-   * Knows **nothing** about AI, prompts, or LLMs. Usable standalone for any Mac coding, build, or sandbox workload.
-   * **Tier 0 (Native Seatbelt)** applies a workload-specific macOS policy through the single-threaded launch helper.
-   * **Tier 1 (Linux microVM)** uses the external `msb` backend with an explicit OCI image, guest RAM budget and 512 MiB host allowance.
-   * **Mach watchdog and process leases** track physical memory (`ri_phys_footprint`), VM pressure and process identity. Recovery leaves unverifiable process groups untouched.
+- It gives each contractor a room with a lock. An agent can change your project and
+  its own files. Your SSH keys and other private folders stay closed.
+- It watches the desk. An agent that uses too much memory is stopped before the Mac
+  slows down, and its work is noted first.
+- It keeps the notebook. Everything an agent was asked, ran and changed goes into one
+  local database, after passwords and keys are blacked out.
+- It writes the shift report. When one contractor has to leave, the next one gets a
+  page with the goal, the changes, what already failed and what to check.
 
-2. **`agenthub` (Repo 2 — The Shared Brain, Flight Recorder & Fast Eyes)**
-   * Imports `memcage` as a normal versioned Rust dependency.
-   * **Few Agents, Hibernate-to-Capsule:** At most three agents of 3 GB run at once, and the line shell keeps one of its own. Switching harnesses or hitting idle/yellow memory pressure snapshots a deterministic **Handoff Capsule** (goal, `jj`/Git diff, last test error, dead-ends) and terminates the idle agent—reclaiming **500 MB–2 GB** immediately.
-   * **Code-Anchored Flight Recorder:** Scrubs secrets at ingest, archives lossless raw dumps in BLAKE3 Zstd blobs, and indexes work by `(repo, file_path, line_range, vcs_rev)` in SQLite WAL + FTS5. A sub-5 ms `SessionStart` hook injects a ~300-token table of contents; deep proof is pulled on demand via MCP.
-   * **5-Tier Web & UI Escalator (Zero Playwright/Node):** Climbs the cheapest possible ladder—Search API → Rust HTTP/Markdown → Moli Headless JS → Moli On-Demand Paint → Ephemeral `chrome-headless-shell`.
+The shift report is written by a program and not by a model. So it costs nothing, takes
+milliseconds and works when the account of the first agent is used up.
 
----
+## High-level design
 
-## 2. High-Level Architecture Diagram
+![All parts of agenthub and memcage and the data that flows between them](diagrams/01-master-system-architecture.png)
 
-```mermaid
-flowchart TB
-    subgraph Z1["1. Developer Terminal & Harnesses"]
-        direction LR
-        CLI["Unified `hub` Shell<br/>(ACP Multiplexer + PTY Escape Hatch)"]
-        VCS["Colocated Jujutsu (jj) + Git<br/>(Host POSIX, Zero Virtualization)"]
-        CLI --- VCS
-    end
+| Part | Runs as | Job |
+| --- | --- | --- |
+| `ah` | One process per terminal | Starts agents, draws panes, answers their tools, checks their network, watches limits |
+| Agent | The vendor's program in a memcage lease | Does the work, with its own login |
+| `hub daemon` | One background process | Reads the logs of all agents into the store |
+| `hub hook`, `hub mcp` | Short or idle children of an agent | Pass events and tool calls to `ah` |
+| Store | Files in `~/.local/share/agenthub` | Remembers |
+| [memcage](https://github.com/mohitmishra786/memcage/tree/v0.1.1) | A library inside `ah` | Sandbox policies, leases, memory watchdog, caches, guests |
 
-    subgraph Z2["2. Repo 2: agenthub (Context, Shell & Web/UI Hub)"]
-        direction TB
-        subgraph Z2A["Memory & Orchestration"]
-            direction LR
-            HOOK["hub-hook<br/>(<5 ms, ~300-tok TOC)"]
-            INGEST["hub-ingest & adapters<br/>(OTLP + Log Pruner)"]
-            REDACT["hub-redact<br/>(Secret & Cookie Scrubber)"]
-            STORE["hub-store<br/>(SQLite WAL + FTS5 + Zstd Blobs)"]
-        end
+Four rules hold everywhere:
 
-        subgraph Z2B["Handoff & Tools"]
-            direction LR
-            CAPSULE["hub-capsule<br/>(Hibernate / Wake)"]
-            MCP["hub-mcp<br/>(Stdio MCP + ACP Delegate)"]
-            WEB["hub-web<br/>(5-Tier Web & UI Router)"]
-        end
+1. **The dependency runs one way.** `agenthub` uses `memcage` 0.1.1. `memcage` knows
+   nothing about agents or models.
+2. **Text is redacted before it is stored and again before it leaves.** `hub-redact`
+   sits in front of the store, the clipboard, handoff files, digests and web results.
+3. **Logins belong to the vendors.** `agenthub` never reads, copies or forwards a
+   subscription token.
+4. **An agent never opens the store.** It asks the `ah` process that started it,
+   through a private socket.
 
-        INGEST --> REDACT --> STORE
-        HOOK <--> STORE
-        CAPSULE <--> STORE
-        MCP <--> STORE
-        MCP --> WEB
-        WEB --> REDACT
-    end
+The 13 libraries and one program are listed in the
+[workspace map](../README.md#workspace-map).
 
-    subgraph Z3["3. Repo 1: memcage (Standalone 16 GB Runtime & Watchdog)"]
-        direction LR
-        ROUTER["Two-Tier Router"]
-        SEATBELT["Tier 0: macOS Seatbelt<br/>(0 MB overhead, Native Speed)"]
-        MICROVM["Tier 1: msb MicroVM<br/>(OCI image + 512 MiB host allowance)"]
-        WATCHDOG["Mach Watchdog & Leases<br/>(ri_phys_footprint, 0 Orphans)"]
-        CACHE["Host Shared LRU Caches<br/>(cargo/uv/pnpm + APFS clonefile)"]
+## Starting an agent
 
-        ROUTER --> SEATBELT
-        ROUTER --> MICROVM
-        SEATBELT --> CACHE
-        MICROVM --> CACHE
-        WATCHDOG -. supervises .-> SEATBELT
-        WATCHDOG -. supervises .-> MICROVM
-    end
+![Six steps from the command line to a pane, with the account, file and network rules](diagrams/03-lld-workspace-auth-sandbox.png)
 
-    subgraph Z4["4. External & Ephemeral Workers"]
-        direction LR
-        SEARCH["Tier 0: Search APIs<br/>(Exa / Parallel / Brave / Linkup)"]
-        MOLI["Tiers 2-3: Shared Moli<br/>(Rust+V8, ~40-140 MB, 25-ctx recycle)"]
-        CHROME["Tier 4: chrome-headless-shell<br/>(chromiumoxide, 1.2 GB cap, 60s reap)"]
-    end
+### Account
 
-    CLI --> HOOK
-    CLI --> INGEST
-    CLI <--> MCP
-    CLI --> ROUTER
-    WATCHDOG -. idle / yellow pressure .-> CAPSULE
-    WEB --> SEARCH
-    WEB --> MOLI
-    WEB --> CHROME
-    WATCHDOG -. leases & reaps .-> MOLI
-    WATCHDOG -. leases & Seatbelts .-> CHROME
-```
+`hub-schema::auth` picks the account. A subscription is the default: `ah` removes every
+account variable of all vendors from the environment, and the program uses its own login.
+An API profile names a variable or a Keychain item, and only this one process gets the
+key. The configuration holds names of keys and rejects keys.
 
----
+### Lease
 
-## 3. Core Runtime Flows
+`hub-capsule` turns each start into a memcage lease with an ID, a budget
+(`harness_mb`, 3 GB) and one of `max_agents` slots. `ah` starts a second copy of itself,
+which waits until the lease is stored, enters Seatbelt and then becomes the agent. The
+policy travels through a pipe and does not show up in process listings.
 
-### Runtime integration in memcage v0.1.1
+The watchdog measures the footprint of the process group every 250 ms:
 
-The six Git dependencies share the same release tag. `hub-capsule` owns
-the adapter. Every leased command starts through memcage's `Launcher`: `hub`
-starts a second copy of itself, which waits until its group, owner, boot
-identity and budget are durably registered, enters Seatbelt and then becomes
-the command. `main` calls `dispatch` first, before any argument is parsed or
-thread is started. The policy travels through a pipe, so it does not appear in
-process listings. Waiting for the start happens on a thread of its own, and a
-command that cannot start is reported with the reason.
+| Event | Agent in use | Agent waiting in the line shell |
+| --- | --- | --- |
+| Memory pressure "warning" | Continues | Ends with a capsule |
+| 80% of the hard limit | Ends with a capsule after the turn. Raw terminals and one-shot runs continue | Ends with a capsule |
+| No activity for `harness_idle` | Ends with a capsule. Raw terminals and one-shot runs continue | Ends with a capsule |
+| Hard limit, or pressure "critical" | Ends with a capsule | Ends with a capsule |
 
-ACP agents talk over the pipes from `Lease::take_stdio`. `hub attach --raw`
-uses `Lease::spawn_on_terminal`, so the agent has its own session and a
-controlling terminal. The terminal starts with the size of the one that `hub`
-runs in, or 80 by 24 without one, and follows later changes.
+### Files
 
-The supervisor samples every 250 ms on macOS and runs on a dedicated thread.
-What happens to an agent depends on whether it is in use, which means during a
-turn, a one-shot run or a raw terminal:
+The policy starts from "nothing". `hub-capsule/src/preset.rs` adds the project, the
+agent's own folders, its installation and what the options name. memcage adds the shared
+`/private/tmp`. Skills are readable and
+never writable, because a changed skill would act in every later session.
+`ah sandbox status` prints the result for the current folder.
 
-| Event | Agent in use | Agent waiting for a prompt |
-| :--- | :--- | :--- |
-| Warning pressure | Continues | Hibernates |
-| 80% of the hard limit | Hibernates after the turn, except raw and one-shot runs | Hibernates |
-| No CPU activity for `harness_idle` | Ends with a capsule, except raw and one-shot runs | Hibernates |
-| Hard limit or critical pressure | Ends with a capsule | Ends with a capsule |
+macOS does not nest sandboxes, so the agents' own sandboxes are off under `ah`.
+`--clone` works on a copy-on-write copy of the project. `--sandbox IMAGE` runs the agent
+in a Linux guest through `msb`.
 
-Warning pressure is the normal state of many 16 GB machines, so it never ends
-work in progress. The idle warning comes 30 seconds before the end and saves a
-complete capsule. memcage counts any CPU time as activity. For agents that use a
-little all the time, the shell also hibernates after `harness_idle` plus those
-30 seconds without a prompt. `on_ended` is always delivered and saves a partial
-capsule if there is none, and the error names the reason and the capsule.
+### Network
 
-memcage cannot measure footprints or pressure on Linux. There, process groups,
-identity checks, idle limits, cancellation and recovery work without Mach or
-Seatbelt. Real GUI launches require Seatbelt.
+`--net` or `harness_network` selects one of four modes:
 
-Each harness has a preset (`hub-capsule/src/preset.rs`) on top of the Workspace
-profile: its project, its own folders and its installation, with network access.
-Rules that memcage cannot express are appended to its policy there. Build and
-GuiTier4 default to loopback. None of them can read hub state, credential trees or
-the authoritative lease database.
+| Mode | Direct connections | Names | Web tools of agenthub |
+| --- | --- | --- | --- |
+| `allow` (default) | All | All | All |
+| `localhost` | This Mac | None | Browser tools on local pages |
+| `deny` | None | None | None |
+| `allowlist` | One port, the proxy | None | `web_fetch` for listed hosts |
 
-MCP servers and hooks inside an agent reach the hub through a Unix socket below
-`/private/tmp`, which belongs to the `ah` process that started the agent. A random
-token in `AGENTHUB_RELAY` protects it. The relay runs the tools with the network
-setting, account and delegation depth of that agent.
-Remote navigation needs an explicit browser grant. Moli must advertise
-`--host` before launch. Both CDP listeners use ephemeral IPv4 loopback
-ports and returned endpoints must match. Browser watchdog TTLs run alongside
-activity timers (Moli 90 seconds, Chrome 60 seconds).
+In `allowlist` mode, `hub-capsule/src/egress.rs` runs a proxy inside the `ah` process:
 
-`--clone` uses lease scratch, with APFS copy-on-write or ordinary copies.
-The original workspace keys shared caches. Cache locks survive through
-supervision. `--sandbox` mounts the selected workspace and caches with
-guest networking denied by default. Failure to run the requested image
-ends the operation. Delegation keeps the same sequential handoff order.
+1. The policy denies all network access and then opens the port of the proxy, listed
+   ports of `localhost` and the certificate service of macOS. A program that ignores
+   `HTTPS_PROXY` cannot connect, and it cannot look up a name either.
+2. The proxy accepts `CONNECT` and plain `http://` requests with the random token of this
+   agent. Another sandboxed agent may be able to reach the port and does not know the token.
+3. The host and port have to match the list. An entry is an exact name, `*.example.org`
+   or a name with a port. Without a port, 80 and 443 are open.
+4. Only then does the proxy look up the name. If any address is private, loopback,
+   link-local or multicast, it refuses. It dials the addresses it checked, so a second
+   DNS answer cannot change the destination.
+5. TLS stays between the agent and the server. The proxy sees host names and no content.
 
-A screenshot without a URL shows the current page. A browser with layout
-captures it directly. A page in DOM mode, or one whose browser was idle and
-ended, is loaded again from its address in Tier 3, and the result is marked
-`re_rendered`. Clicks and typed values are never repeated. A page that has left
-loopback cannot use the reload to reach a loopback address.
+The list has the hosts that each harness needs, plus GitHub, crates.io, npm and PyPI.
+`allow_hosts` adds more, and `"!github.com"` in it closes one. The proxy is a set of tasks owned by the lease and ends with it.
+Refused names go to `logs/egress.jsonl` after redaction.
 
-`hub doctor` probes process identity, Mach footprint and VM pressure
-read-only. Policy application, clone capability on the selected volume
-and VM boot are checked when used. The database check reads a running archive
-through a read-only connection with a read-only WAL index, and a private copy if
-the index is missing. Startup and `hub gc` sweep verified
-orphans through memcage. GC also handles abandoned scratch, unlocked build
-caches above 10 GiB and expired archive data. Legacy hub lease entries
-only protect pruning.
+Two agents need more. Antigravity listens on a free local port. OpenCode also connects to
+its own server on a changing port, so in this mode it can reach every server on this Mac.
 
-### Archive and ingest
+### Relay
 
-The version 6 migration projects scrubbed content into two bounded FTS5
-columns (1,536 literal bytes and 512 expansion bytes). The version 7 migration
-records the initial vendor inventory, historical boundaries and pending
-OpenCode rows. Both retain the original archive and progress records. The version 9
-migration adds tables for tool calls, model usage, accounts, runs and timings, and
-the origin and time of trace edges.
-OpenCode reads a private DB/WAL pair and creates its own SHM. Only the
-agenthub database is eligible for checkpoint or vacuum. SQLite uses a
-1 MiB page cache per connection and ingest discards oversized batch buffers.
-A burst can trigger an opportunistic WAL truncate without waiting for readers.
+MCP servers and hooks inside an agent reach `ah` through a Unix socket below
+`/private/tmp`, protected by a random token in `AGENTHUB_RELAY`. `ah` answers with the
+network mode, account and delegation depth of that agent, so its tools cannot do more
+than the agent itself.
 
-The version 8 migration adds `pack_frames` and `packed`. A new blob is written
-as a file first, so ingest never waits for compression of a group. When nothing
-new arrives, the daemon packs files of up to 256 KiB in slices of one second. It
-collects blobs in record order into frames of 256 KiB, compresses them with
-Zstd level 3, decompresses each frame again and checks every BLAKE3 hash. The
-frames are committed with full synchronization, and only then are the files
-deleted. A crash at any step leaves a file, a packed copy or both, and the next
-run removes the duplicates. Readers look for the file first and then in the
-index. `hub gc` drops frames without live blobs, and `--pack` rewrites those that
-are mostly unused. After each slice, the daemon returns freed memory to the
-system, because the allocator of macOS would keep it.
+## Handoff engine
 
-Several programs write to the store at once. Every transaction that writes takes
-the write lock at its start and holds it for about 100 ms at most. After a long one,
-the writer pauses for an eighth of that time, and the others try every 4 ms for up
-to 15 seconds. The timeout of SQLite sleeps for up to 100 ms between attempts and
-could miss every gap of a busy daemon.
+![Layer 1 compiles a packet without a model, Layer 2 senses limits and adds a summary](diagrams/04-lld-hybrid-handoff-engine.png)
 
-Dictionary training calls the fastCover trainer with a small table (`f = 18`)
-and at most 2 MiB of samples. The defaults of Zstd allocate tens of megabytes of
-working memory for the same ratio, which was the peak of the daemon.
+[HANDOFF.md](HANDOFF.md) describes the use. This section describes the machinery.
 
-`hub-adapters::shorten` handles records above 4 MiB. It copies the JSON as a
-stream, keeps the structure and all numbers, and shortens long strings. Each
-string is redacted before it is cut, and the word at the cut is dropped, so that
-half of a secret cannot pass as ordinary text.
+### Layer 1: the compiler
 
-### Session context by project
+`hub-handoff` builds a Markdown packet from four sources:
 
-A card belongs to the project where its session was first seen. The project is
-the repository around the working directory, found by walking up to `.git` or
-`.jj` without starting a process. Linked worktrees and further jj workspaces
-count as their main repository, and a submodule is a project of its own. Outside
-a repository, the project is exactly this folder. Tool and end events write the
-table of contents of the project to `toc/<id>.txt` and that of all projects to
-`toc.txt`. `hub hook SessionStart` reads one of these files and opens no database.
-Cards from before 0.2.0 have no project until their session continues.
+- **Signals.** While ingest reads a record, `hub-adapters::signals` keeps what a handoff
+  needs: prompts, final replies, commands with exit codes, errors and limits. Reading a
+  session is then an index lookup and not a second pass over its log.
+- **Edges.** Which turn changed which lines of which file.
+- **Git.** `status`, `diff` and `log` run in parallel with a shared deadline of 35 ms and
+  without taking locks. If one is late, the packet names the command to run.
+- **The last summary** of Layer 2, if there is one.
 
-### Terminal workspace
+The compiler ranks files by recent edits, and separates failures into three groups. A
+command that never succeeded later is a dead end and is shown with its error. One that
+was fixed later becomes a single line. A search without a match is dropped. Sections
+follow in the order of how rarely they change, so a prompt cache can keep the start of
+the packet. The text is cut to `handoff.tokens` (1,800) and redacted once more.
 
-`ah` on a terminal runs `hub-tui`. Each pane is an ordinary memcage lease on a
-terminal of its own, started like `ah claude` with its own account, Seatbelt policy and
-relay.
+If the daemon has not seen the end of a log yet, the compiler reads the missing tail
+first. A session without an index takes longer once, and is indexed after that.
 
-- A thread per pane reads the terminal of the agent into `alacritty_terminal`, and
-  another one writes its input. A panic of this engine is caught, and only that pane
-  gets a new screen. Version 0.26 panics after 4,096 nested keyboard modes.
-- Keys reach the agent as the bytes that the terminal sent. A scanner takes out only
-  the prefix key, the mouse, pasted text and answers to our own questions.
-- The main loop waits for input, output, signals and one-shot timers. Output within
-  8 ms becomes one frame. A frame contains the changed cells only and is wrapped in
-  synchronized output (mode 2026).
-- Footprint and pressure come from the watchdog, which measures every 250 ms anyway.
-  It wakes the workspace after changes of 5 MB or of the pressure level.
-- An agent works if its output keeps a steady rhythm. Echo, resizing and single updates
-  do not count, and nothing reads the text.
-- The first frame does not wait for the store. Recovery after a crash follows it.
-- Leaving, `SIGTERM`, a hangup and a panic restore the terminal and end every lease.
+### Delivery
 
-### Usage from two sources
+| Way | Guarantee |
+| --- | --- |
+| `--copy` | Goes to `pbcopy` through a pipe, never through arguments |
+| `--file` | New file with mode 0600, never overwritten. A lock protects `INDEX.md` |
+| `--stdout` | Only the packet |
+| `--to AGENT` | Starts the agent with the instruction to read the packet |
+| `capsule_read` | The same packet for an agent that asks by itself |
 
-OTLP spans carry the tokens that a harness reports about itself. The same usage
-is in its log, so records from the four known harnesses keep them in
-`observed_in` and `observed_out` and only the log counts.
+Two handoffs in the same second get different file names, because a file is created only
+if it does not exist.
 
-### Flow A: 16 GB Hibernate-to-Capsule (Switching Harnesses)
+### Layer 2: sensing and summaries
 
-```mermaid
-sequenceDiagram
-    participant U as Developer (`hub` Shell)
-    participant W as memcage-watchdog
-    participant C as hub-capsule
-    participant S as hub-store (SQLite)
-    participant A1 as Active Agent (e.g. Claude)
-    participant A2 as Next Agent (e.g. Codex)
+`hub-acp/src/sense.rs` watches each interactive agent:
 
-    Note over U,W: Triggered by `/switch codex`, idle timeout, or yellow memory pressure between turns
-    W->>C: on_idle_warning / on_pressure / on_soft_limit
-    C->>S: Save Handoff Capsule (goal, jj diff, last test error, dead-ends)
-    C->>W: Safe to terminate outgoing lease
-    W->>A1: SIGTERM -> SIGKILL process group (reclaims 500 MB - 2 GB)
-    U->>A2: Wake via ACP + inject Handoff Capsule + hub-mcp
-    A2-->>U: Continues seamlessly with zero copy-paste
-```
+| Source | Signal |
+| --- | --- |
+| Status line of Claude Code, passed by `ah` for this run only | 5-hour and weekly limit, context window |
+| Log of Codex | 5-hour and weekly limit, context window |
+| `agy usage --json`, every 5 minutes while a pane is open | 5-hour and weekly limit |
+| Error records in any log | Limit reached |
+| Screen of a pane | Limit messages, if the log does not say it |
 
-### Flow B: 5-Tier Lean Web & UI Escalation Waterfall
+When a limit is reached, the packet is saved at once as a shadow copy without a model,
+and the workspace shows `Press Ctrl+\ h to export handoff`.
 
-```mermaid
-flowchart LR
-    T0["Tier 0: Search<br/>SQLite Cache -> Exa / Parallel<br/>(0 MB local RAM)"]
-    T1["Tier 1: Rust Fetch<br/>wreq + Hydration JSON +<br/>dom_smoothie + Markdown<br/>(~10 MB / <150 ms)"]
-    T2["Tier 2: Moli DOM/JS<br/>Rust + V8, No Paint<br/>Interactive @e1 refs<br/>(~40-80 MB / ~35 ms)"]
-    T3["Tier 3: Moli --lazy<br/>On-Demand Stylo/Taffy/Vello<br/>Flexbox/Grid Screenshots<br/>(~90-140 MB)"]
-    T4["Tier 4: Ephemeral Chrome<br/>chrome-headless-shell +<br/>chromiumoxide + Seatbelt<br/>(60s idle auto-reap -> 0 MB)"]
+Summaries are off by default. With `handoff.checkpoints = true`, `ah` asks a small model
+at 20, 40, 60, 80 and 90% of the 5-hour limit, at 80% of the context window and under
+memory pressure. It does so only after 5 new turns or 3 changed files, and one at a time.
+The model reads a digest of 15,000 to 25,000 tokens. The digest keeps the first request,
+the latest turns, open errors and final replies, and says how much was shortened.
 
-    T0 -->|URL selected| T1
-    T1 -->|Empty SPA / 403 / UI needed| T2
-    T2 -->|Needs CSS layout / screenshot| T3
-    T3 -->|SVG / Animation / OAuth / Anti-bot| T4
-```
+The same vendor's command line writes the summary, in an empty folder, without tools,
+with 512 MB and 25 seconds. After a limit, no model is asked. Any failure leaves the last
+summary in place. A later packet merges that summary with everything that happened since,
+again without a model.
 
----
+## Storage and telemetry
 
-## 4. Repository Split & Workspace Structure
+![Ingest pipeline, tables and files of the store, and the tiers of the web engine](diagrams/05-lld-storage-telemetry-moli.png)
 
-**Strict One-Way Dependency Law:** `agenthub` (Repo 2) depends on `memcage` (Repo 1). `memcage` **never** imports anything from `agenthub`.
-
-### Repo 1: `memcage` (Cargo Workspace)
 ```text
-memcage/
-├── Cargo.toml
-├── docs/
-│   └── ARCHITECTURE.md          # Pure systems scope (no AI/LLM mentions)
-└── crates/
-    ├── memcage-core/            # SandboxSpec, MemoryBudget, MachineProfile, LeaseHandle, PressureLevel
-    ├── memcage-lease/           # POSIX setpgid process groups, SQLite leases, idle TTL & crash sweep
-    ├── memcage-watchdog/        # Mach ri_phys_footprint + VM pressure monitor + pre-kill callbacks
-    ├── memcage-seatbelt/        # Tier 0: macOS Seatbelt policy compiler + FFI wrapper
-    ├── memcage-microvm/         # Tier 1: msb OCI backend + APFS clonefile
-    ├── memcage-cache/           # Shared host build caches (cargo/uv/pnpm) + LRU disk sweeper
-    └── memcage-cli/             # Binary: `memcage run`, `memcage cap`, `memcage ps`, `memcage gc`
+~/.local/share/agenthub/   0700, files 0600
+  config.toml              settings
+  state.db                 SQLite in WAL mode with FTS5
+  blobs/                   redacted records as Zstd files, named by BLAKE3
+  handoffs/PROJECT-ID/     packets, INDEX.md and optionally CHRONICLE.md
+  toc/                     the short context that SessionStart prints
+  logs/egress.jsonl        hosts that the allowlist refused
+~/.local/state/memcage/    leases.db and private scratch folders
+~/.cache/memcage/          shared build caches and browsers
 ```
 
-### Repo 2: `agenthub` (Cargo Workspace)
-```text
-agenthub/
-├── Cargo.toml                   # Depends on memcage-* crates
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── RUNNING_AGENTS.md
-│   ├── WORKSPACE.md
-│   └── ROADMAP_AND_BENCHMARKS.md
-├── benches/                     # 5-test 16 GB local benchmark suite
-└── crates/
-    ├── hub-schema/              # OTel GenAI spans, Agent Trace, HandoffCapsule, 5 web/UI MCP schemas
-    ├── hub-redact/              # Mandatory secret/token/cookie scrubber (regex + Shannon entropy)
-    ├── hub-store/               # SQLite WAL + FTS5 + BLAKE3 Zstd CAS blobs + URL TTL cache
-    ├── hub-adapters/            # Isolated parsers: claude.rs, codex.rs, gemini.rs, opencode.rs + pruner
-    ├── hub-ingest/              # Localhost HTTP OTLP receiver (127.0.0.1:4318) + incremental tailer
-    ├── hub-trace/               # Code-anchored (repo, file, line_range, rev) index + deterministic cards
-    ├── hub-capsule/             # Handoff Capsule builder + Hibernate/Wake controller
-    ├── hub-acp/                 # Unified CLI multiplexer (ACP + wrapped PTY escape hatch)
-    ├── hub-tui/                 # Terminal workspace: panes, input, layout and drawing
-    ├── hub-web/                 # 5-tier web/UI engine (search, fetch, moli, chrome, a11y, waterfall)
-    ├── hub-mcp/                 # Stdio MCP server (memory/handoff + 5 web/UI tools, ~550-tok schema)
-    ├── hub-hook/                # Sub-5 ms lifecycle hook binary (SessionStart TOC, PostToolUse, End)
-    └── hub-cli/                 # Binary: `hub`, `hub daemon`, `hub hook`, `hub mcp`, `hub handoff`, `hub stats`
-```
+- **Ingest.** The daemon follows the JSONL files of Claude Code, Codex and Antigravity by
+  offset, and reads a private snapshot of the SQLite database of OpenCode. It also accepts
+  OTLP on `127.0.0.1:4318`. When a harness reports usage in both, the log counts.
+- **Records above 4 MiB** are copied as a stream. Long strings are redacted, then
+  shortened, so that half a secret cannot pass as ordinary text.
+- **Search.** FTS5 indexes at most 2 KB per record: paths, identifiers and errors first.
+  The full text stays in the blob.
+- **Packing.** A new blob is a file, so ingest never waits for compression. When idle, the
+  daemon joins small blobs into 256 KiB groups in `state.db`, decompresses each group,
+  checks every hash, commits, and only then removes the files.
+- **Writers.** Every writing transaction takes the lock at its start and holds it for
+  about 100 ms at most. Others try again every 4 ms for up to 15 seconds.
+- **Schema.** The store has version 9. The tables of the handoff engine exist next to it
+  without a new version, so version 0.4.0 can still open the store and ignores them. What
+  it writes meanwhile is indexed later.
+- **Telemetry stays local.** `ah telemetry` reads tokens, tools, memory and accounts from
+  the store. Nothing is sent anywhere.
 
-### On-Disk Storage Layout
-```text
-~/.local/share/agenthub/         # chmod 0700
-├── state.db                     # SQLite WAL + FTS5 (packed blobs, spans, traces, capsules, URL cache)
-├── blobs/                       # BLAKE3 Zstd files: new blobs and those above 256 KiB
-│   └── dicts/                   # Versioned Zstd JSON dictionaries
-├── toc/                         # Session context of each project, toc.txt has all
-└── config.toml                  # 16 GB profile, API key refs (env/Keychain), harness paths
+The session context comes from `toc/`: `hub hook SessionStart` reads one small file of the
+current project and opens no database.
 
-~/.local/state/memcage/          # MEMCAGE_STATE_DIR
-├── leases.db                    # Authoritative process identities and budgets
-└── scratch/                     # Private per-lease workspaces and temporary files
+## Web engine
 
-~/.cache/memcage/                # MEMCAGE_CACHE_DIR for the shared build caches
-├── cargo-target/                # Rust targets keyed by workspace
-├── sccache/                     # Compiler cache
-├── uv/                          # Shared Python cache
-├── pnpm/                        # Shared JS cache
-└── browsers/                    # Managed moli + chrome-headless-shell binaries & ephemeral profiles
-```
+`hub-web` tries the cheapest tier first and moves on only if the page needs it: search
+APIs, a Rust HTTP client that extracts readable text, Moli without painting, Moli with
+layout, and headless Chrome. The browsers run in leases with their own sandbox, and end
+after 90 and 60 seconds without use. [WEB.md](WEB.md) has the details.
 
----
+`allowlist` mode stops at the second tier for remote pages. A browser page can open
+connections, such as WebRTC, that the address check does not see.
 
-## 5. Locked-In Technology & 16 GB Budget Decisions
+## Terminal workspace
 
-| Layer | Winning Choice | Target Footprint / Speed | Rejected Alternatives |
-|---|---|---|---|
-| **Code & Undo** | Colocated `jj` + Git + Seatbelt | 0 MB overhead, 100% native | Turso `agentfs` (beta NFS/Git/Rust bugs) |
-| **Untrusted / Linux** | memcage `MsbBackend` | Guest cap + 512 MiB host allowance | Docker Desktop (~752 MB tax), Apple `container` (no free-page reporting) |
-| **Hot Index & Search** | SQLite WAL + FTS5 | <25 MB RSS, 0.07 ms BM25 | DuckDB (single-writer lock breaks multi-process CLI) |
-| **Cold Archive** | BLAKE3 CAS + Zstd (lvl 1–3, dict, 256 KiB groups) | 510 MB/s write, 1,550 MB/s read | Raw vendor `.jsonl` (30-day Gemini purge, startup RAM leaks) |
-| **Tier 0 Search** | Exa / Parallel Fast (+ Brave / Linkup) | 0 MB local RAM, $0–$5/mo | SearXNG (Google `SG_SS` challenge broke scraping), Firecrawl (7 Docker containers) |
-| **Tier 1 Fetch** | `wreq` + Hydration JSON + `dom_smoothie` + `html-to-markdown` | ~8–15 MB RSS, 30–150 ms | Crawl4AI (Python + Playwright), Node scrapers |
-| **Tiers 2–3 UI/JS** | `lexmount/moli` (Rust + V8, `--mock` and `--lazy`) | ~35 ms start, ~40–140 MB | Lightpanda (no CSS renderer, AGPL, silent click-through), Obscura (layout/cookie bugs), OxiBrowser (`boa_engine` SPA gaps) |
-| **Tier 4 Fallback** | Ephemeral `chrome-headless-shell` (`chromiumoxide`) | 1 shared process, **0 MB** after 60s idle | `@playwright/mcp` (~3,600-tok schema bloat + Node), `safaridriver` (no headless mode) |
+`ah` without arguments runs `hub-tui`. Each pane is an ordinary lease on a terminal of its
+own.
+
+- One thread per pane feeds the output of the agent into `alacritty_terminal`. If this
+  engine panics, only that pane gets a new screen.
+- Keys reach the agent as the bytes that the terminal sent. Only the prefix key, the
+  mouse, pasted text and answers to our own questions are taken out.
+- Output within 8 ms becomes one frame that contains the changed cells.
+- The first frame does not wait for the store or for recovery after a crash.
+- Work that may block, such as a handoff, runs outside the drawing loop.
+
+[WORKSPACE.md](WORKSPACE.md) lists keys and commands.
+
+## Threat model
+
+The agent is trusted to be useful and not trusted to be careful. It may follow
+instructions hidden in a web page or a dependency, and so may the programs it starts.
+
+| Threat | Protection | What remains |
+| --- | --- | --- |
+| Reading credentials in the home folder | Closed by default. No setting opens `~/.ssh`, `~/.aws`, `~/.gnupg` or Keychains | Claude Code may read the login Keychain file, because its own login is there |
+| Sending the project to a stranger | `--net allowlist` | **Allowed hosts accept uploads.** An agent can push to any repository on `github.com` that its token or a planted token can write to, publish a gist or a package, or send text to its own provider. `allow_hosts = ["!github.com"]` closes GitHub |
+| Reaching a host behind an allowed one | Exact names, checked addresses | A content network can serve several customers from one address and route by the name inside TLS, which the proxy does not read |
+| Leaking through DNS | No name lookups in the sandbox | None known |
+| Leaking through a system service | `allowlist` opens no service that downloads for others | `trustd` checks certificates and may fetch issuer certificates from an address named in one |
+| Reaching local services | Closed in `allowlist` and `deny`, except listed ports | OpenCode can reach servers on this Mac |
+| Secrets in the archive or a handoff | Redaction by patterns and entropy, before storage and before each delivery | Heuristic. Read a packet before you share it |
+| Changing what later sessions do | Skills, the store and the settings of `ah` are not writable | An agent can write its own settings folder, as it does without `ah` |
+| Files of other programs in `/private/tmp` | Sockets and private folders of `ah` there are closed | The rest of this folder is open to every agent |
+| Using another account | All account variables removed, one key for one process | None known |
+| Instructions in archived text | The packet says that quoted output is data | A model may follow them anyway |
+
+Out of scope: an attacker who already runs code as you outside the sandbox, flaws in
+macOS Seatbelt, and what a vendor does with the prompts it receives.
+
+## Failures and recovery
+
+| Failure | What happens by itself | What you can do |
+| --- | --- | --- |
+| Usage limit in the middle of work | Shadow packet, banner, no model call | `Ctrl+\` `h`, or `ah handoff --to codex` |
+| Agent killed for memory | Capsule with goal and diff, reason on the screen | `ah handoff --last claude --to claude` |
+| `ah` or the Mac crashes | The next start ends orphans and removes scratch folders | `ah gc --dry-run` shows what is left |
+| Terminal looks broken after `kill -9` | Nothing | `reset` |
+| Daemon stopped | Logs wait. A handoff reads the missing tail itself | `hub daemon`, or load the LaunchAgent |
+| Git slow or locked | The packet comes on time and names the command | Run that command |
+| Summary times out or fails | The last one stays. The packet covers the rest | `ah handoff --summarize` later |
+| Host refused | 403 with the reason. `ah` names the host at the end | `ah sandbox allow --host example.org` |
+| Path refused | The error names the path and the option | `ah sandbox allow PATH` |
+| `config.toml` invalid | Start refused, the unknown field is named | Fix it, or restore your copy |
+| Store damaged | Commands name the problem, `hub doctor` checks it | Restore the backup, then `ah trace rebuild` |
+| Downgrade to 0.4.0 | It opens the same store | First remove `[handoff]` and `allow_hosts` from `config.toml`, which it does not know |
+
+## Budgets
+
+Measured on an Apple Silicon MacBook with 16 GB and macOS 26 during normal use of the
+machine, with the release build of 0.5.0. Handoffs use a copy of a real archive. Times of
+commands include the start of the process.
+
+| Measurement | Limit | Measured |
+| --- | --- | --- |
+| Size of the program | 30 MB | 29.5 MB |
+| First frame of `ah` | 10 ms median, 25 ms at most | 9.5 ms median, 19 ms at most |
+| Key to its echo on the screen | 2 ms | 0.6 ms median, 0.8 ms p95 |
+| Switch between panes | 5 ms | 0.6 ms median, 0.8 ms p95 |
+| Memory of `ah` with two panes | 15 MB | 10 MB |
+| `hub hook SessionStart` | 5 ms p95 | 2.9 ms median, 4.7 ms p95 |
+| `ah handoff --stdout`, 37 sessions | 50 ms p95 | 19 ms median, 45 ms p95 |
+| Merge of a summary and later work | 50 ms p95 | 32 ms median, 40 ms p95 |
+| Model tokens for both | 0 | 0 |
+| Digest of a session with 148,000 tokens | 15,000 to 25,000 tokens | 20,300 tokens |
+| Planted secrets that came out anywhere | 0 | 0 of 6,000 |
+
+`benches/README.md` describes the browser benchmarks.
+
+## Decisions
+
+Each entry has the choice, the reason and its price.
+
+**ADR 1. The packet is compiled and not written by a model.** A handoff is needed most
+when no model can be asked. A program gives the same result each time and cannot invent a
+passing test. Price: it reports what happened and explains little. Layer 2 exists for that.
+
+**ADR 2. Signals are extracted during ingest.** Reading the log of a session that is
+not indexed takes about 0.3 seconds, and an indexed one fits into 50 ms. Price: more rows
+in the store, and one slower handoff for a session that was never indexed.
+
+**ADR 3. No schema version for the new tables.** Version 0.4.0 refuses a store with a
+higher version. Additive tables keep the way back open. Price: a small state table that
+records what the older version wrote meanwhile.
+
+**ADR 4. Summaries go through the vendor's own command line.** `agenthub` needs no HTTP
+client for models, no keys and no copied logins, and the text stays with the vendor that
+has it already. Price: a process start of some seconds, and four sets of options to follow.
+
+**ADR 5. Summaries are off by default.** They use the quota of the user. Price: fewer
+people will find them.
+
+**ADR 6. The allowlist is a proxy and not a list of addresses.** Seatbelt can name ports
+and cannot name hosts. Addresses of large services change all the time. Price: programs
+that ignore proxy variables, such as `ssh`, do not work in this mode.
+
+**ADR 7. The proxy does not open TLS.** Inspection would need our certificate in every
+program and would show all prompts to `ah`. Price: the proxy cannot see what is uploaded
+to an allowed host.
+
+**ADR 8. The proxy lives in the `ah` process.** It ends with the agent and cannot be left
+behind. Price: one proxy per agent instead of a shared one.
+
+**ADR 9. The status line of Claude Code is set per run.** `ah` passes it on the command
+line and keeps an existing one working. Price: sessions started without `ah` show no
+limits.
+
+**ADR 10. One sandbox, and it is ours.** macOS does not nest sandboxes, so `ah` switches
+off those of the agents and enforces its own. Price: one policy has to fit four
+programs, and it is kept in one file for that reason.

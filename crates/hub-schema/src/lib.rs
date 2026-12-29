@@ -384,7 +384,8 @@ pub struct Config {
     pub account: Option<(AuthMode, Option<String>)>,
     pub harness_profile: String,
     pub harness_network: Option<String>,
-    /// Hosts that agents with the network `allowlist` may reach in addition.
+    /// Hosts that agents with the network `allowlist` may reach in addition, and with
+    /// `!` in front the usual ones that they may not.
     pub allow_hosts: Vec<String>,
     pub browser_network: String,
     pub sandbox_network: String,

@@ -140,7 +140,7 @@ fn model(h: &Home, name: &str, format: &str) -> Result<()> {
 input=$(cat)
 case "$input" in *"GOAL: Make the parser faster"*"FAILED AND NEVER"*) seen=whole;; *) seen=nothing;; esac
 case "$input" in *sk-ant*) seen=secret;; esac
-text="## State\\nRead by $(basename "$0"), $seen, marker ${AGENTHUB_CHECKPOINT:-none}, relay ${AGENTHUB_RELAY:-none}, files $(ls | wc -l | tr -d ' ').\\n\\n## Decisions\\nThe table lookup stays, options $(echo "$@" | tr -d '\"\n')"
+text="## State\\nRead by $(basename "$0"), $seen, marker ${AGENTHUB_CHECKPOINT:-none}, relay ${AGENTHUB_RELAY:-none}, folder $(ls >/dev/null 2>&1 && echo open) with $(ls | wc -l | tr -d ' ') files.\\n\\n## Decisions\\nThe table lookup stays, options $(echo "$@" | tr -d '\"\n')"
 printf 'FORMAT\n' "$text"
 "####;
     h.tool(name, &script.replace("FORMAT", format))
@@ -196,7 +196,7 @@ fn every_harness_can_summarize_its_sessions() -> Result<()> {
         assert!(said.contains(&format!("{model} read about")), "{said}");
         for part in [
             format!("(by {model})"),
-            format!("Read by {program}, whole, marker 1, relay none, files 0."),
+            format!("Read by {program}, whole, marker 1, relay none, folder open with 0 files."),
             options.into(),
             "`cargo test speed` failed".into(),
         ] {

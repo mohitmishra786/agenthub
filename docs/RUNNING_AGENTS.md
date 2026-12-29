@@ -29,7 +29,7 @@ after `--` goes to the agent unchanged.
 | `--max-budget-usd N` | Spend cap for one-shot runs of Claude Code. Refused elsewhere |
 | `--add-dir DIR` | Another folder that the agent may change. Can be repeated |
 | `--allow-read PATH` | Another file or folder that it may read. Can be repeated |
-| `--net allow\|localhost\|deny` | Network. Open by default |
+| `--net allow\|allowlist\|localhost\|deny` | [Network](#network). Open by default |
 | `--no-sandbox` | Run without a sandbox |
 
 ## Accounts
@@ -71,11 +71,15 @@ auth = "work"                   # or "subscription"
 ## Sandbox
 
 An agent can change its project, its own folders, such as `~/.claude`, and the
-folders from `--add-dir`. The project is the repository around the current folder.
+folders from `--add-dir`, and use the shared `/private/tmp`. The project is the repository around the current folder.
 It can read the system and its own installation. The rest of the home directory is
 closed, including `~/.ssh`, browser profiles and the store of agenthub. When an
 agent fails after the sandbox denied a path, `ah` prints the path and the option
 that allows it.
+
+`ah sandbox status [AGENT]` shows what each agent can reach in the current folder.
+`ah sandbox allow PATH` lets all agents read a path, and `--write` change it. It shows the
+change of `config.toml` and asks before writing. It refuses folders with credentials.
 
 `ah` refuses to start in the home directory itself. Tool folders such as `~/.cargo`
 and `~/.rustup` are closed too. Open what your projects need for good:
@@ -85,7 +89,7 @@ and `~/.rustup` are closed too. Open what your projects need for good:
 read = ["~/.cargo", "~/.rustup"]
 write = ["~/.cargo/registry"]
 # deny = ["~/project/secrets"]
-# network = "localhost"
+# network = "allowlist"
 # keychain = "write"
 ```
 
@@ -97,6 +101,46 @@ one. `ah` warns when the login is old. Then run `claude` once without `ah`, or s
 
 macOS does not allow a sandbox inside a sandbox, so `ah` cannot run inside an agent
 that has a sandbox of its own, and the agents' own sandboxes are off under `ah`.
+
+## Network
+
+```sh
+ah codex --net allowlist
+ah sandbox allow --host docs.example.org
+```
+
+```toml
+harness_network = "allowlist"   # for all agents
+allow_hosts = ["docs.example.org", "*.example.net", "localhost:3000", "!github.com"]
+```
+
+| Mode | The agent and its commands reach |
+| --- | --- |
+| `allow` | Everything |
+| `allowlist` | The hosts of its vendor, GitHub, crates.io, npm, PyPI and `allow_hosts` |
+| `localhost` | Servers on this Mac |
+| `deny` | Nothing |
+
+An entry of `allow_hosts` is a host, `*.` and a domain for all hosts below it, or a host
+with a port. Ports other than 80 and 443 have to be named. `!` in front closes a usual host.
+
+With `allowlist`, the sandbox denies every connection except the one to a proxy inside `ah`,
+which `HTTPS_PROXY` names. Git over HTTPS, cargo, npm, pip, curl, Node.js and Python use it.
+Programs that ignore it, such as `ssh`, fail. Use `https://` addresses for Git remotes.
+A local development server needs its port in the list, as in `localhost:3000`.
+
+Three limits of this mode:
+
+- An allowed host can receive data. An agent can push to `github.com` if it has a token.
+- OpenCode can also reach servers on this Mac, because its own server uses a changing port.
+- Log in before you use it. The login pages of the vendors are not in the list.
+
+`ah sandbox status` lists the hosts and what was refused lately. When a program was refused,
+`ah` says so at the end.
+
+`web_fetch` and `web_search` follow the same list. Search works if the host of the provider is
+in it, such as `api.exa.ai`. A model provider that you configured in OpenCode needs its host in
+the list too. The host of `base_url` in a profile is added by itself.
 
 ## Skills
 
@@ -131,7 +175,7 @@ the ones that it brings along, start the agent without `ah` or with `--no-sandbo
 
 ## MCP servers
 
-Remote servers work while the network is open. Local servers run inside the sandbox
+Remote servers work while the network is open. With `allowlist`, add their hosts. Local servers run inside the sandbox
 of their agent, so their own folders are closed. `ah` says so when an agent starts,
 and `ah doctor` lists all servers by name. A server that asks for a login, or reports
 `Operation not permitted`, usually needs its folder:
