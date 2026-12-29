@@ -107,6 +107,8 @@ pub fn parse(line: &str, agents: &[(String, bool)]) -> Result<Option<Command>> {
         "notices" => Command::Notices,
         "help" => Command::Help,
         "quit" | "exit" => Command::Quit,
+        #[cfg(debug_assertions)]
+        "panic" => panic!("a test asked for this"),
         _ => bail!("there is no command /{name}. /help lists all of them"),
     };
     ensure!(words.is_empty(), "/{name} takes no arguments");

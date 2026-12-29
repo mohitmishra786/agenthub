@@ -33,8 +33,11 @@ pub fn run(cfg: Config, name: &'static str) -> Result<()> {
     };
     let runtime = crate::runtime()?;
     let result = runtime.block_on(hub_tui::run(Arc::new(host)));
-    // A report that is still being read must not hold up the end.
-    runtime.shutdown_background();
+    if result.is_ok() {
+        // A report that is still being read must not hold up the end. After an error,
+        // agents may still run, and dropping the runtime waits for their end.
+        runtime.shutdown_background();
+    }
     result
 }
 impl Host for Workspace {

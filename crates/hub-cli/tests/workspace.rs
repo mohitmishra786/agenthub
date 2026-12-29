@@ -172,8 +172,13 @@ impl Terminal {
     /// Waits for the end and checks what is left of it.
     #[track_caller]
     fn ended(&mut self, home: &Home) {
+        self.ended_with(home, 0);
+    }
+    #[track_caller]
+    fn ended_with(&mut self, home: &Home, code: i32) {
         self.see("ah ended with ");
-        assert!(self.text().contains("ah ended with 0"), "{}", self.text());
+        let end = format!("ah ended with {code}");
+        assert!(self.text().contains(&end), "{}", self.text());
         let after = tcgetattr(&self.inside).unwrap();
         // The kernel sets this one itself whenever a terminal leaves the raw mode.
         let pending = LocalModes::PENDIN;
@@ -393,6 +398,20 @@ fn signals_give_the_terminal_back() -> Result<()> {
         t.signal(signal);
         t.ended(&h);
     }
+    Ok(())
+}
+#[test]
+fn a_panic_gives_the_terminal_back() -> Result<()> {
+    let h = home()?;
+    let mut t = Terminal::new(h.ah(&[]))?;
+    t.see("Choose an agent below");
+    t.press("claude\r");
+    t.see("claude on agenthub");
+    t.command("codex");
+    t.see("codex on agenthub");
+    t.command("panic");
+    t.see("a test asked for this");
+    t.ended_with(&h, 101);
     Ok(())
 }
 #[test]
