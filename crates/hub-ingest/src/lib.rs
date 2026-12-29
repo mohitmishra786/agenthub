@@ -154,6 +154,19 @@ pub fn router(store: Store) -> Router {
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(Queue { tx, drops })
 }
+/// Give freed memory back after a burst. The allocator of macOS keeps it otherwise,
+/// and it counts as memory of the idle daemon.
+fn release_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a null zone means all zones and a goal of 0 as much as possible.
+        // The function only touches free memory and may be called at any time.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    }
+}
 pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
     let address = otlp_address(cfg.otlp_port);
     let listener = tokio::net::TcpListener::bind(address)
@@ -190,9 +203,11 @@ pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
                     let (c, s) = (cfg.clone(), stopped.clone());
                     let more = tokio::task::spawn_blocking(move || {
                         let end = std::time::Instant::now() + SLICE;
-                        tail::tidy(&c, || {
+                        let more = tail::tidy(&c, || {
                             std::time::Instant::now() >= end || s.load(Ordering::Acquire)
-                        })
+                        });
+                        release_memory();
+                        more
                     })
                     .await;
                     tidied = std::time::Instant::now();

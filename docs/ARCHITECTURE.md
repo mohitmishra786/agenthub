@@ -186,7 +186,9 @@ frames are committed with full synchronization, and only then are the files
 deleted. A crash at any step leaves a file, a packed copy or both, and the next
 run removes the duplicates. Readers look for the file first and then in the
 index. `hub gc` drops frames without live blobs, and `--pack` rewrites those that
-are mostly unused.
+are mostly unused. After each
+slice, the daemon returns freed memory to the system, because the allocator of
+macOS would keep it.
 
 Dictionary training calls the fastCover trainer with a small table (`f = 18`)
 and at most 2 MiB of samples. The defaults of Zstd allocate tens of megabytes of

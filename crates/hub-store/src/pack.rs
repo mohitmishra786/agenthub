@@ -12,7 +12,7 @@ const FRAME: usize = 256 << 10;
 /// Larger blobs stay files. They compress well alone and waste little space.
 const LARGEST: usize = FRAME;
 /// Bounds the memory and the time of one transaction.
-const FRAMES: usize = 16;
+const FRAMES: usize = 4;
 /// Free space to leave to everything else.
 const RESERVE: u64 = 64 << 20;
 
@@ -67,10 +67,14 @@ fn slice<'a>(raw: &'a [u8], hash: &Digest, start: usize, len: usize) -> Result<&
         _ => anyhow::bail!("corrupt archive"),
     }
 }
-/// Adds a frame and checks what the database returns for it.
-fn insert(db: &Connection, frame: &Frame) -> Result<i64> {
-    let mut encoder = zstd::bulk::Compressor::new(3)?;
+type Encoder = zstd::bulk::Compressor<'static>;
+fn encoder() -> Result<Encoder> {
+    let mut encoder = Encoder::new(3)?;
     encoder.include_checksum(true)?;
+    Ok(encoder)
+}
+/// Adds a frame and checks what the database returns for it.
+fn insert(db: &Connection, frame: &Frame, encoder: &mut Encoder) -> Result<i64> {
     let data = encoder.compress(&frame.raw)?;
     db.prepare_cached("INSERT INTO pack_frames(raw,data) VALUES(?,?)")?
         .execute(params![frame.raw.len(), data])?;
@@ -149,6 +153,7 @@ impl Store {
         let mut committed = position;
         let mut frame = Frame::default();
         let mut full: Vec<Frame> = Vec::new();
+        let mut encoder = encoder()?;
         let mut seen = HashSet::new();
         loop {
             let page = self
@@ -180,7 +185,7 @@ impl Store {
                     committed = record;
                 }
                 if full.len() == FRAMES {
-                    self.commit(&mut full, committed, &mut total)?;
+                    self.commit(&mut full, committed, &mut encoder, &mut total)?;
                     seen = frame.blobs.iter().map(|(hash, ..)| *hash).collect();
                     if stop() {
                         total.more = true;
@@ -197,17 +202,23 @@ impl Store {
             committed = position;
         }
         if !full.is_empty() {
-            self.commit(&mut full, committed, &mut total)?;
+            self.commit(&mut full, committed, &mut encoder, &mut total)?;
         }
         Ok(total)
     }
-    fn commit(&self, full: &mut Vec<Frame>, cursor: i64, total: &mut Packed) -> Result<()> {
+    fn commit(
+        &self,
+        full: &mut Vec<Frame>,
+        cursor: i64,
+        encoder: &mut Encoder,
+        total: &mut Packed,
+    ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
         for frame in &*full {
-            let id = insert(&tx, frame)?;
+            let id = insert(&tx, frame, encoder)?;
             let mut place = tx.prepare_cached("INSERT OR IGNORE INTO packed VALUES(?,?,?,?)")?;
             for (hash, start, len) in &frame.blobs {
                 place.execute(params![hash, id, start, len])?;
@@ -269,6 +280,7 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<(i64, Digest, usize, usize)>>>()?;
             let mut source: Option<(i64, Vec<u8>)> = None;
             let mut frame = Frame::default();
+            let mut encoder = encoder()?;
             let last = places.len();
             for (i, (id, hash, start, len)) in places.into_iter().enumerate() {
                 if source.as_ref().is_none_or(|(open, _)| *open != id) {
@@ -277,7 +289,7 @@ impl Store {
                 let (_, raw) = source.as_ref().unwrap();
                 frame.add(hash, slice(raw, &hash, start, len)?);
                 if frame.raw.len() >= FRAME || i + 1 == last {
-                    let id = insert(&tx, &frame)?;
+                    let id = insert(&tx, &frame, &mut encoder)?;
                     let mut place =
                         tx.prepare_cached("UPDATE packed SET frame=?,start=? WHERE hash=?")?;
                     for (hash, start, _) in &frame.blobs {
