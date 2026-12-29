@@ -1,6 +1,5 @@
 //! Hibernation commits the capsule before releasing any live process.
 pub mod isolation;
-pub mod launch;
 pub mod lease;
 mod watch;
 use anyhow::{Result, ensure};
@@ -10,7 +9,9 @@ use hub_store::{
     Store,
     rusqlite::{OptionalExtension, params},
 };
-pub use watch::Watch;
+/// Has to be the first call in `main`, see [`lease::Job`].
+pub use memcage_seatbelt::launcher::dispatch;
+pub use watch::{Retired, Watch};
 
 use std::path::Path;
 

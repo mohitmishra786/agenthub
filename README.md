@@ -5,7 +5,7 @@ Gemini CLI and OpenCode on a 16 GB Apple Silicon Mac. The design keeps one
 harness active, ties session history to code revisions and uses a five-tier
 web/UI engine to avoid keeping a full browser resident.
 
-[memcage v0.1.0](https://github.com/mohitmishra786/memcage/tree/v0.1.0)
+[memcage v0.1.1](https://github.com/mohitmishra786/memcage/tree/v0.1.1)
 supervises harnesses and ephemeral browsers. On macOS, Seatbelt controls
 native access and a watchdog samples physical footprint and VM pressure
 every 100 ms. Linux keeps POSIX leases, crash recovery and cancellation.
@@ -233,7 +233,7 @@ holds the archive maintenance lock through retention and vacuum.
 
 The 11 libraries and one binary share a [workspace manifest](Cargo.toml).
 The six runtime libraries come from the
-[`memcage` v0.1.0 tag](https://github.com/mohitmishra786/memcage/tree/v0.1.0).
+[`memcage` v0.1.1 tag](https://github.com/mohitmishra786/memcage/tree/v0.1.1).
 Cargo.lock pins the revision. The dependency runs one way. Isolation, process
 leases and memory pressure supervision belong to memcage.
 

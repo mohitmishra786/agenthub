@@ -9,8 +9,8 @@ use agent_client_protocol::{
 };
 use anyhow::{Context, Result, ensure};
 use hub_capsule::{
-    Watch,
-    lease::{Job, Lease},
+    Retired, Watch,
+    lease::{IDLE_WARNING, Job, Lease},
     read, snapshot,
 };
 use hub_redact::clean;
@@ -22,12 +22,15 @@ use std::{io::Write, path::Path, process::Command, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::unix::pipe::Receiver,
+    signal::unix::{SignalKind, signal},
     sync::mpsc,
     time::timeout,
 };
 pub const SHELL_DESCRIPTION: &str = "interactive ACP shell";
 
-fn job(cfg: &Config, name: &str, args: &[String], watch: Watch) -> Result<Job> {
+/// `idle` is the time without CPU activity after which the agent hibernates, or
+/// zero for one that is never idle.
+fn job(cfg: &Config, name: &str, args: &[String], watch: Watch, idle: u64) -> Result<Job> {
     let mut cmd = Command::new(args.first().context("empty harness command")?);
     cmd.args(&args[1..]).env_remove("AGENTHUB_CONTROL");
     if let Some(p) = &cfg.control {
@@ -36,7 +39,11 @@ fn job(cfg: &Config, name: &str, args: &[String], watch: Watch) -> Result<Job> {
     if let Some(trace) = &cfg.traceparent {
         cmd.env("TRACEPARENT", trace);
     }
-    let mut job = Job::new(cmd, name, MemoryBudget::with_hard_limit(cfg.harness_mb, 0))?;
+    let mut job = Job::new(
+        cmd,
+        name,
+        MemoryBudget::with_hard_limit(cfg.harness_mb, idle),
+    )?;
     job.harness(cfg)?;
     watch.root(job.workdir.clone());
     job.watch = Some(watch);
@@ -52,8 +59,10 @@ struct Agent {
 impl Agent {
     async fn write(&mut self, v: &Value) -> Result<()> {
         let input = self.lease.stdin.as_mut().context("closed stdin")?;
-        input.write_all(format!("{v}\n").as_bytes()).await?;
-        input.flush().await?;
+        // The pipe breaks when the agent has ended.
+        if input.write_all(format!("{v}\n").as_bytes()).await.is_err() {
+            return Err(self.ended().await);
+        }
         Ok(())
     }
     async fn rpc(
@@ -97,10 +106,18 @@ impl Agent {
                 return Ok((msg["result"].clone(), clean(&answer)));
             }
         }
-        anyhow::bail!("agent disconnected")
+        Err(self.ended().await)
+    }
+    /// Why the agent stopped answering.
+    async fn ended(&mut self) -> anyhow::Error {
+        match timeout(Duration::from_secs(2), self.lease.wait()).await {
+            Ok(Ok(ended)) => anyhow::anyhow!("{ended}"),
+            Ok(Err(error)) => error,
+            Err(_) => anyhow::anyhow!("the agent closed its output"),
+        }
     }
     async fn start(cfg: &Config, h: HarnessKind, args: &[String], watch: Watch) -> Result<Self> {
-        let mut lease = job(cfg, h.name(), args, watch.clone())?.piped(cfg)?;
+        let mut lease = job(cfg, h.name(), args, watch.clone(), cfg.harness_idle)?.piped(cfg)?;
         let lines = BufReader::new(lease.stdout.take().context("missing ACP output")?).lines();
         let mut a = Self {
             watch,
@@ -148,7 +165,7 @@ async fn native(cfg: &Config, h: HarnessKind, text: &str, watch: Watch) -> Resul
         .cloned()
         .unwrap_or_else(|| native_args(h));
     args.push(text.into());
-    let mut lease = job(cfg, h.name(), &args, watch)?.piped(cfg)?;
+    let mut lease = job(cfg, h.name(), &args, watch, 0)?.piped(cfg)?;
     lease.stdin.take();
     let mut lines = BufReader::new(lease.stdout.take().context("missing output")?).lines();
     let mut result = String::new();
@@ -161,8 +178,7 @@ async fn native(cfg: &Config, h: HarnessKind, text: &str, watch: Watch) -> Resul
             }
         }
     }
-    let status = lease.wait().await?;
-    ensure!(status.success(), "{} exited with {status}", h.name());
+    lease.wait().await?.success()?;
     if cfg.clone_workspace {
         let id = snapshot(
             &Store::open(&cfg.home)?,
@@ -181,8 +197,8 @@ pub struct Shell {
     agent: Option<Agent>,
     goal: String,
     context: String,
-    tx: mpsc::UnboundedSender<(String, String)>,
-    events: mpsc::UnboundedReceiver<(String, String)>,
+    tx: mpsc::UnboundedSender<Retired>,
+    events: mpsc::UnboundedReceiver<Retired>,
 }
 impl Shell {
     pub fn new(cfg: Config, harness: HarnessKind) -> Self {
@@ -229,7 +245,7 @@ impl Shell {
                         if self.cfg.sandbox.is_none()
                             && !self.cfg.acp.contains_key(self.harness.name()) =>
                     {
-                        eprintln!("ACP unavailable ({e}), using native CLI")
+                        eprintln!("ACP unavailable ({e:#}), using native CLI")
                     }
                     Err(e) => return Err(e),
                 }
@@ -241,9 +257,15 @@ impl Shell {
                 a.session.clone(),
                 self.goal.clone(),
             );
-            let r = a.prompt(&input).await?;
+            let answer = a.prompt(&input).await;
+            a.watch.rest();
+            if answer.is_err() && a.lease.finished() {
+                // The next prompt starts a new one.
+                self.agent = None;
+            }
+            let answer = answer?;
             self.context.clear();
-            r
+            answer
         } else {
             let r = native(&self.cfg, self.harness, &input, watch()?).await?;
             self.context = format!(
@@ -293,7 +315,10 @@ pub async fn shell(mut cfg: Config) -> Result<()> {
 pub async fn interactive(mut sh: Shell) -> Result<()> {
     let root = std::env::current_dir()?;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = signal(SignalKind::terminate())?;
+    // memcage ends an agent that uses no CPU time. Some use a little all the time,
+    // so an unused prompt ends them as well, shortly after memcage would have.
+    let idle = Duration::from_secs(sh.cfg.harness_idle) + IDLE_WARNING;
     loop {
         eprint!("{}> ", sh.harness.name());
         std::io::stderr().flush()?;
@@ -301,14 +326,15 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
             line=stdin.next_line()=>line?,
             _=tokio::signal::ctrl_c()=>None,
             _=term.recv()=>None,
-            Some((id,capsule))=sh.events.recv()=>{
-                if let Some(a)=&sh.agent && a.lease.handle.lease_id!=id{continue}
+            Some(retired)=sh.events.recv()=>{
+                if let Some(a)=&sh.agent && a.lease.handle.lease_id!=retired.lease{continue}
                 if let Some(mut a)=sh.agent.take(){a.lease.stop().await?;}
+                eprintln!("{} hibernated because {}. Handoff capsule: {}",sh.harness.name(),retired.reason,retired.capsule);
                 sh.goal.clear();
-                sh.wake(sh.harness,&capsule)?;
+                sh.wake(sh.harness,&retired.capsule)?;
                 continue
             },
-            _=tokio::time::sleep(Duration::from_secs(sh.cfg.harness_idle)),if sh.agent.is_some()=>Some("/idle".into()),
+            _=tokio::time::sleep(idle),if sh.agent.is_some()=>Some("/idle".into()),
         };
         let Some(line) = line else {
             if sh.agent.is_some() || !sh.goal.is_empty() {
@@ -392,39 +418,77 @@ pub async fn raw(cfg: &Config, h: HarnessKind) -> Result<()> {
     } else {
         None
     };
+    // Before the first size is read, so that no change is missed.
+    let mut resize = signal(SignalKind::window_change())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let pair = nix::pty::openpty(None, None)?;
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     for fd in [&pair.master, &pair.slave] {
         fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     }
+    rustix::termios::tcsetwinsize(&pair.master, terminal_size())?;
+    let screen = pair.master.try_clone()?;
     let mut output = std::fs::File::from(pair.master);
     let mut input = output.try_clone()?;
-    let slave = pair.slave;
     let (tx, _rx) = mpsc::unbounded_channel();
     let watch = Watch::new(cfg.home.clone(), h.name().into(), "raw terminal".into(), tx)?;
-    let mut lease = job(cfg, h.name(), &[h.name().into()], watch)?.start(
-        cfg,
-        [
-            slave.try_clone()?.into(),
-            slave.try_clone()?.into(),
-            slave.into(),
-        ],
-    )?;
+    // Someone may be reading the screen, so there is no idle limit.
+    let mut lease =
+        job(cfg, h.name(), &[h.name().into()], watch, 0)?.on_terminal(cfg, pair.slave)?;
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin(), &mut input);
     });
-    let drain =
-        tokio::task::spawn_blocking(move || std::io::copy(&mut output, &mut std::io::stdout()));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        status=lease.wait()=>ensure!(status?.success(),"PTY child failed"),
-        _=tokio::signal::ctrl_c()=>lease.stop().await?,
-        _=term.recv()=>lease.stop().await?,
+    let drain = tokio::task::spawn_blocking(move || show(&mut output));
+    let ended = loop {
+        tokio::select! {
+            ended=lease.wait()=>break Some(ended?),
+            _=resize.recv()=>rustix::termios::tcsetwinsize(&screen, terminal_size())?,
+            _=tokio::signal::ctrl_c()=>break None,
+            _=term.recv()=>break None,
+            _=hangup.recv()=>break None,
+        }
     };
-    if let Err(e) = drain.await?
-        && e.raw_os_error() != Some(nix::libc::EIO)
-    {
-        return Err(e.into());
+    lease.stop().await?;
+    // The last output often explains a failure.
+    drain.await??;
+    match ended {
+        Some(ended) => ended.success(),
+        None => Ok(()),
     }
-    Ok(())
+}
+/// Copies terminal output as it arrives. A prompt does not end with a newline.
+fn show(output: &mut impl std::io::Read) -> std::io::Result<()> {
+    let mut screen = std::io::stdout().lock();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        match output.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                screen.write_all(&buffer[..n])?;
+                screen.flush()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // Every process has let go of the terminal.
+            Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+/// Size of the terminal of the hub, or a common one when there is none.
+fn terminal_size() -> rustix::termios::Winsize {
+    let sizes = [
+        rustix::termios::tcgetwinsize(std::io::stdout()),
+        rustix::termios::tcgetwinsize(std::io::stdin()),
+    ];
+    sizes
+        .into_iter()
+        .flatten()
+        .find(|size| size.ws_row > 0 && size.ws_col > 0)
+        .unwrap_or(rustix::termios::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        })
 }

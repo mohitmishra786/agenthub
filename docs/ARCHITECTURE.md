@@ -99,23 +99,43 @@ flowchart TB
 
 ## 3. Core Runtime Flows
 
-### Runtime integration in memcage v0.1.0
+### Runtime integration in memcage v0.1.1
 
 The six Git dependencies share the same release tag. `hub-capsule` owns
-the adapter. ACP pipes and raw PTY descriptors are prepared before
-`Lease::spawn_as`. The child starts as `hub __launch` and waits on a pipe
-until its group, owner, boot identity and budget are durably registered.
-This helper enters Seatbelt through memcage before any async runtime starts.
-The parent supervises on a dedicated thread and hands completion to Tokio.
+the adapter. Every leased command starts through memcage's `Launcher`: `hub`
+starts a second copy of itself, which waits until its group, owner, boot
+identity and budget are durably registered, enters Seatbelt and then becomes
+the command. `main` calls `dispatch` first, before any argument is parsed or
+thread is started. The policy travels through a pipe, so it does not appear in
+process listings. Waiting for the start happens on a thread of its own, and a
+command that cannot start is reported with the reason.
 
-Interactive agents have zero CPU-idle TTL. The shell owns activity-based
-hibernation. On macOS the watchdog samples every 100 ms. Warning pressure
-or 80% of the hard limit requests a capsule before termination. Hard limits
-trigger termination and critical pressure triggers a kill. Emergency saves
-are best effort. The final supervisor outcome covers missed notifications,
-and the adapter deduplicates saves per lease. Linux uses memcage process
-groups, identity checks, cancellation and recovery without Mach or Seatbelt.
-Real GUI launches require Seatbelt.
+ACP agents talk over the pipes from `Lease::take_stdio`. `hub attach --raw`
+uses `Lease::spawn_on_terminal`, so the agent has its own session and a
+controlling terminal. The terminal starts with the size of the one that `hub`
+runs in, or 80 by 24 without one, and follows later changes.
+
+The supervisor samples every 100 ms on macOS and runs on a dedicated thread.
+What happens to an agent depends on whether it is in use, which means during a
+turn, a one-shot run or a raw terminal:
+
+| Event | Agent in use | Agent waiting for a prompt |
+| :--- | :--- | :--- |
+| Warning pressure | Continues | Hibernates |
+| 80% of the hard limit | Hibernates after the turn, except raw and one-shot runs | Hibernates |
+| No CPU activity for `harness_idle` | Ends with a capsule, except raw and one-shot runs | Hibernates |
+| Hard limit or critical pressure | Ends with a capsule | Ends with a capsule |
+
+Warning pressure is the normal state of many 16 GB machines, so it never ends
+work in progress. The idle warning comes 30 seconds before the end and saves a
+complete capsule. memcage counts any CPU time as activity. For agents that use a
+little all the time, the shell also hibernates after `harness_idle` plus those
+30 seconds without a prompt. `on_ended` is always delivered and saves a partial
+capsule if there is none, and the error names the reason and the capsule.
+
+memcage cannot measure footprints or pressure on Linux. There, process groups,
+identity checks, idle limits, cancellation and recovery work without Mach or
+Seatbelt. Real GUI launches require Seatbelt.
 
 The Workspace profile defaults to denied networking and permits trusted
 hooks to reach hub state. Build and GuiTier4 default to loopback. Neither
@@ -160,8 +180,8 @@ sequenceDiagram
     participant A1 as Active Agent (e.g. Claude)
     participant A2 as Next Agent (e.g. Codex)
 
-    Note over U,W: Triggered by `/switch codex`, idle timeout, or macOS yellow memory pressure
-    W->>C: Pre-kill / Hibernate Callback
+    Note over U,W: Triggered by `/switch codex`, idle timeout, or yellow memory pressure between turns
+    W->>C: on_idle_warning / on_pressure / on_soft_limit
     C->>S: Save Handoff Capsule (goal, jj diff, last test error, dead-ends)
     C->>W: Safe to terminate outgoing lease
     W->>A1: SIGTERM -> SIGKILL process group (reclaims 500 MB - 2 GB)

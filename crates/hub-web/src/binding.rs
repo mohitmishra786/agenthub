@@ -40,7 +40,8 @@ pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<bool> 
     let mut job = Job::new(
         cmd,
         "moli-help",
-        MemoryBudget::with_hard_limit(cfg.moli_mb, cfg.moli_idle),
+        // The timeout below ends it, however slowly this machine starts programs.
+        MemoryBudget::with_hard_limit(cfg.moli_mb, 0),
     )?;
     job.browser(cfg, profile, false)?;
     let mut lease = job.piped(cfg)?;
@@ -54,8 +55,9 @@ pub async fn probe(cfg: &Config, binary: &Path, profile: &Path) -> Result<bool> 
             .take(65537)
             .read_to_string(&mut help)
             .await?;
+        lease.wait().await?.success()?;
         ensure!(
-            help.len() <= 65536 && lease.wait().await?.success() && supports(&help, "--host"),
+            help.len() <= 65536 && supports(&help, "--host"),
             "cannot verify moli serve --host support"
         );
         Ok::<_, anyhow::Error>(())

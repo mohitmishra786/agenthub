@@ -1478,6 +1478,7 @@ dependencies = [
  "hub-store",
  "memcage-core",
  "nix",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2158,16 +2159,16 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "memcage-cache"
-version = "0.1.0"
-source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.0#826015477ea74f87691c092a1c9079e866ed8388"
+version = "0.1.1"
+source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.1#6695d5de54be6cf810a695f1800aaeb264cd1f42"
 dependencies = [
  "memcage-core",
 ]
 
 [[package]]
 name = "memcage-core"
-version = "0.1.0"
-source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.0#826015477ea74f87691c092a1c9079e866ed8388"
+version = "0.1.1"
+source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.1#6695d5de54be6cf810a695f1800aaeb264cd1f42"
 dependencies = [
  "serde",
  "thiserror",
@@ -2175,8 +2176,8 @@ dependencies = [
 
 [[package]]
 name = "memcage-lease"
-version = "0.1.0"
-source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.0#826015477ea74f87691c092a1c9079e866ed8388"
+version = "0.1.1"
+source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.1#6695d5de54be6cf810a695f1800aaeb264cd1f42"
 dependencies = [
  "libc",
  "memcage-core",
@@ -2185,8 +2186,8 @@ dependencies = [
 
 [[package]]
 name = "memcage-microvm"
-version = "0.1.0"
-source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.0#826015477ea74f87691c092a1c9079e866ed8388"
+version = "0.1.1"
+source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.1#6695d5de54be6cf810a695f1800aaeb264cd1f42"
 dependencies = [
  "libc",
  "memcage-core",
@@ -2194,16 +2195,17 @@ dependencies = [
 
 [[package]]
 name = "memcage-seatbelt"
-version = "0.1.0"
-source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.0#826015477ea74f87691c092a1c9079e866ed8388"
+version = "0.1.1"
+source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.1#6695d5de54be6cf810a695f1800aaeb264cd1f42"
 dependencies = [
+ "libc",
  "memcage-core",
 ]
 
 [[package]]
 name = "memcage-watchdog"
-version = "0.1.0"
-source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.0#826015477ea74f87691c092a1c9079e866ed8388"
+version = "0.1.1"
+source = "git+https://github.com/mohitmishra786/memcage.git?tag=v0.1.1#6695d5de54be6cf810a695f1800aaeb264cd1f42"
 dependencies = [
  "libc",
  "memcage-core",

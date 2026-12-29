@@ -28,12 +28,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync","time","macros","rt","net","signal","io-util","process","io-std","rt-multi-thread"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
-memcage-lease = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
-memcage-watchdog = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
-memcage-seatbelt = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
-memcage-cache = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
-memcage-microvm = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.0" }
+memcage-core = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.1" }
+memcage-lease = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.1" }
+memcage-watchdog = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.1" }
+memcage-seatbelt = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.1" }
+memcage-cache = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.1" }
+memcage-microvm = { git = "https://github.com/mohitmishra786/memcage.git", tag = "v0.1.1" }
 
 hub-schema = { path = "crates/hub-schema" }
 hub-redact = { path = "crates/hub-redact" }

@@ -42,5 +42,6 @@ tracing.workspace = true
 wreq-impersonate = ["hub-web/wreq-impersonate"]
 
 [dev-dependencies]
-nix = { version="0.31", features=["term"] }
+nix = { version="0.31", features=["term","signal"] }
+rustix = { version = "1", features = ["termios"] }
 toml.workspace = true

@@ -39,8 +39,6 @@ struct Cli {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
-    #[command(name = "__launch", hide = true)]
-    Launch,
     /// Inspect local capabilities and storage without making changes.
     Doctor {
         /// Emit a versioned report with check statuses and remediation.
@@ -184,9 +182,8 @@ fn startup_hook() -> Option<Format> {
     (hub_hook::canonical(event) == Some("SessionStart")).then_some(format)
 }
 fn main() -> anyhow::Result<()> {
-    if std::env::args_os().nth(1).is_some_and(|s| s == "__launch") {
-        return hub_capsule::launch::enter();
-    }
+    // Must stay first. Confined commands start through another copy of this program.
+    hub_capsule::dispatch();
     // Skip clap, configuration, SQLite, and the async runtime on this path.
     if let Some(format) = startup_hook() {
         return hook("SessionStart", format);
@@ -245,7 +242,6 @@ fn main() -> anyhow::Result<()> {
         shell = hub_acp::SHELL_DESCRIPTION
     );
     match cmd {
-        Some(Command::Launch) => anyhow::bail!("invalid launch gate"),
         Some(Command::Doctor { json }) => doctor::run(json),
         Some(Command::Init { write, .. }) => init::run(write.as_deref())?,
         Some(Command::Hook { event, format }) => hook(&event, format)?,

@@ -1,33 +1,41 @@
 //! memcage owns process identity, signalling and reaping. The hub table only
 //! interlocks with log pruning, never authorizes termination.
-use crate::{Watch, launch};
-use anyhow::{Context, Result};
+use crate::Watch;
+use anyhow::{Context, Result, ensure};
 use hub_schema::{Config, now};
 use hub_store::{Store, rusqlite::params};
 use memcage_core::{
-    CriticalPressureAction, HardLimitAction, LeaseHandle, MachineProfile, MemoryBudget,
+    CriticalPressureAction, HardLimitAction, LeaseEnd, LeaseHandle, MachineProfile, MemoryBudget,
     PressureLevel, WatchdogCallback,
 };
 use memcage_lease::{
-    process,
-    process_group::{DEFAULT_GRACE, LeaderEvent, Lease as Group, new_lease_id},
-    reaper::{self, IdleTracker},
+    process::{self, ProcessId},
+    process_group::{DEFAULT_GRACE, Lease as Group, new_lease_id},
+    reaper,
     state::LeaseState,
     store::{LeaseRecord, LeaseStore, SqliteStore, StateDir},
 };
+use memcage_seatbelt::launcher::{LaunchError, Launcher, PendingLaunch};
 use memcage_watchdog::{
-    engine::EngineConfig,
-    supervisor::{EndReason, Supervisor, SupervisorConfig, SystemCollector},
+    engine::{Cause, EngineConfig},
+    supervisor::{Collector, EndReason, Outcome, Supervisor, SupervisorConfig, SystemCollector},
 };
+use nix::libc::SIGTERM;
 use std::{
-    io::{self, Write},
+    fmt,
+    os::fd::OwnedFd,
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{net::unix::pipe, sync::oneshot};
+
+/// Time between the idle warning, which saves a capsule, and the idle end.
+pub const IDLE_WARNING: Duration = Duration::from_secs(30);
+/// Longest wait for the capsule of an agent that has already ended.
+const CAPSULE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn recover(home: &Path) -> Result<()> {
     let mut store = StateDir::open(StateDir::default_path()?)?.store()?;
@@ -67,33 +75,37 @@ pub fn reconcile(home: &Path, store: &SqliteStore) -> Result<()> {
     Ok(())
 }
 
+/// Ends a lease from any thread.
 #[derive(Clone)]
-pub(crate) struct Stop {
-    pub id: String,
-    send: Arc<dyn Fn() + Send + Sync>,
-}
+pub(crate) struct Stop(Arc<dyn Fn() + Send + Sync>);
 impl Stop {
     pub fn request(&self) {
-        (self.send)()
+        (self.0)()
     }
 }
 #[cfg(test)]
-pub(crate) fn test_stop() -> (Stop, mpsc::Receiver<()>) {
-    let (tx, rx) = mpsc::channel();
-    (
-        Stop {
-            id: "test".into(),
-            send: Arc::new(move || {
-                let _ = tx.send(());
-            }),
-        },
-        rx,
-    )
+pub(crate) fn test_stop() -> (Stop, std::sync::mpsc::Receiver<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = Stop(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    (stop, rx)
 }
 
+/// Streams of a new command.
+enum Streams {
+    /// Pipes to the hub. Errors go where those of the hub go.
+    Pipes,
+    /// A session of its own on this terminal.
+    Terminal(OwnedFd),
+}
+
+/// A command that will run under supervision. The hub is its own launch helper, so
+/// its `main` has to call [`dispatch`](crate::dispatch) first.
 pub struct Job {
     pub id: String,
     pub command: Command,
+    /// Seatbelt policy. Empty for guests, which their own backend isolates.
     pub policy: String,
     pub budget: MemoryBudget,
     pub label: String,
@@ -115,27 +127,53 @@ impl Job {
         })
     }
     pub fn piped(self, cfg: &Config) -> Result<Lease> {
-        let (input, send) = io::pipe()?;
-        let (recv, output) = io::pipe()?;
-        let stdin = pipe::Sender::from_owned_fd(send.into())?;
-        let stdout = pipe::Receiver::from_owned_fd(recv.into())?;
-        let mut lease = self.start(cfg, [input.into(), output.into(), Stdio::inherit()])?;
-        lease.stdin = Some(stdin);
-        lease.stdout = Some(stdout);
-        Ok(lease)
+        self.start(cfg, Streams::Pipes)
     }
-    pub fn start(self, cfg: &Config, stdio: [Stdio; 3]) -> Result<Lease> {
+    /// Runs the command in a session of its own on `terminal`. The caller keeps the
+    /// other end of the pair and has to read it.
+    pub fn on_terminal(self, cfg: &Config, terminal: OwnedFd) -> Result<Lease> {
+        self.start(cfg, Streams::Terminal(terminal))
+    }
+    /// The command, held back until its lease is recorded.
+    fn hold(&self) -> Result<(Command, PendingLaunch)> {
+        // The supervisor ends a start that takes too long.
+        let launcher = Launcher::current_exe()?.timeout(Duration::MAX);
+        let program = self.command.get_program();
+        let (mut helper, pending) = if self.policy.is_empty() {
+            launcher.unconfined(program)?
+        } else {
+            launcher.confined(&self.policy, program)?
+        };
+        helper.args(self.command.get_args());
+        for (name, value) in self.command.get_envs() {
+            match value {
+                Some(value) => helper.env(name, value),
+                None => helper.env_remove(name),
+            };
+        }
+        if let Some(dir) = self.command.get_current_dir() {
+            helper.current_dir(dir);
+        }
+        Ok((helper, pending))
+    }
+    fn start(self, cfg: &Config, streams: Streams) -> Result<Lease> {
         let budget = self.budget;
         budget.validate(MachineProfile::from_total_mb(
             cfg.machine_gb.saturating_mul(1024),
         ))?;
         let mut store = StateDir::open(StateDir::default_path()?)?.store()?;
         let hub = Store::open(&cfg.home)?;
-        let (mut helper, mut gate) = launch::prepare(&self.command, &self.policy)?;
-        let [input, output, error] = stdio;
-        helper.stdin(input).stdout(output).stderr(error);
-        let group = Group::spawn_as(self.id, &mut helper, DEFAULT_GRACE)?;
-        drop(helper);
+        let (mut helper, pending) = self.hold()?;
+        let mut group = match streams {
+            Streams::Pipes => {
+                helper.stdin(Stdio::piped()).stdout(Stdio::piped());
+                Group::spawn_as(self.id, &mut helper, DEFAULT_GRACE)?
+            }
+            Streams::Terminal(terminal) => {
+                Group::spawn_on_terminal(self.id, &mut helper, DEFAULT_GRACE, terminal)?
+            }
+        };
+        let stdio = group.take_stdio();
         let handle = group.handle().clone();
         let id = handle.lease_id.clone();
         store.upsert(&LeaseRecord {
@@ -154,29 +192,43 @@ impl Job {
                 "INSERT INTO leases(id,pid,pgid,session) VALUES(?,?,?,?)",
                 params![id, handle.pid, handle.pgid, self.label],
             )?;
-            let (stop, run) = supervision(group, budget, watch.clone())?;
+            let stdin = stdio
+                .stdin
+                .map(|pipe| pipe::Sender::from_owned_fd(pipe.into()))
+                .transpose()?;
+            let stdout = stdio
+                .stdout
+                .map(|pipe| pipe::Receiver::from_owned_fd(pipe.into()))
+                .transpose()?;
+            let supervisor = supervise(group, budget, watch.clone())?;
+            let signal = supervisor.stop_handle();
+            let stop = Stop(Arc::new(move || signal.stop(SIGTERM)));
             if let Some(w) = &watch {
                 w.connect(stop.clone())
             }
+            // From here on, recovery can clean up after a crash of the hub. Starting
+            // blocks, so it must not happen on a thread of the async runtime.
+            let launch = thread::Builder::new()
+                .name("hub-launch".into())
+                .spawn(move || pending.start())?;
             let (tx, rx) = oneshot::channel();
             let home = cfg.home.clone();
-            let key = id.clone();
+            let (key, label) = (id.clone(), self.label);
             let mut running = StateDir::open(StateDir::default_path()?)?.store()?;
             let worker = thread::Builder::new()
                 .name("hub-supervisor".into())
                 .spawn(move || {
-                    let result = run(&mut running);
-                    if let Some(w) = watch {
-                        w.finish(result.as_ref().ok().map(|(_, reason)| *reason));
-                    }
+                    let outcome = supervisor.run(&mut running, &mut |_, _| Ok(()));
+                    let capsule = watch.and_then(|w| w.settle(CAPSULE_TIMEOUT));
                     if running.get(&key).is_ok_and(|v| v.is_none())
                         && let Err(e) = forget(&home, &key)
                     {
                         eprintln!("lease metadata cleanup failed: {e}");
                     }
-                    let _ = tx.send(result.map(|(s, _)| s));
+                    let failure = launch.join().ok().and_then(Result::err);
+                    let _ = tx.send(finish(label, outcome, failure, capsule));
                 })?;
-            let lease = Lease {
+            Ok(Lease {
                 handle,
                 budget,
                 stop,
@@ -184,11 +236,9 @@ impl Job {
                 _resources: self.resources,
                 workdir: self.workdir,
                 done: rx,
-                stdin: None,
-                stdout: None,
-            };
-            gate.write_all(&[1])?;
-            Ok(lease)
+                stdin,
+                stdout,
+            })
         })();
         if result.is_err() {
             store.remove(&id)?;
@@ -196,6 +246,91 @@ impl Job {
         }
         result
     }
+}
+/// How a command ended.
+#[derive(Debug)]
+pub struct Ended {
+    pub label: String,
+    pub status: ExitStatus,
+    pub end: LeaseEnd,
+    /// Capsule that was saved because of the end.
+    pub capsule: Option<String>,
+}
+impl Ended {
+    /// Fails with the reason unless the command itself reported success.
+    pub fn success(&self) -> Result<()> {
+        ensure!(
+            self.end == LeaseEnd::Exited && self.status.success(),
+            "{self}"
+        );
+        Ok(())
+    }
+}
+impl fmt::Display for Ended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.end == LeaseEnd::Exited {
+            // The status names itself, such as "exit status: 1".
+            write!(f, "{} ended with {}", self.label, self.status)?;
+        } else {
+            write!(
+                f,
+                "{} was terminated because {}",
+                self.label,
+                explain(self.end)
+            )?;
+        }
+        if let Some(id) = &self.capsule {
+            write!(f, ". Handoff capsule: {id}")?;
+        }
+        Ok(())
+    }
+}
+/// Completes the sentence "it was terminated because".
+pub(crate) fn explain(end: LeaseEnd) -> String {
+    match end {
+        LeaseEnd::Exited => "it exited".into(),
+        LeaseEnd::HardLimit { footprint_mb } => {
+            format!("its footprint of {footprint_mb} MiB reached the hard limit")
+        }
+        LeaseEnd::CriticalPressure => "the memory pressure of the system became critical".into(),
+        LeaseEnd::IdleTtl => "it was idle for as long as its budget allows".into(),
+        LeaseEnd::Requested { .. } => "the hub stopped it".into(),
+        _ => "it could not be supervised any longer".into(),
+    }
+}
+fn finish(
+    label: String,
+    outcome: memcage_core::Result<Outcome>,
+    failure: Option<LaunchError>,
+    capsule: Option<String>,
+) -> Result<Ended> {
+    let outcome = outcome.with_context(|| format!("{label} could not be supervised"))?;
+    if let Some(err) = outcome.storage_error {
+        eprintln!("lease storage error: {err}");
+    }
+    let status = outcome.status;
+    let end = match outcome.reason {
+        EndReason::Exited => LeaseEnd::Exited,
+        EndReason::Enforced(Cause::HardLimit) => LeaseEnd::HardLimit {
+            footprint_mb: outcome.peak_footprint_bytes >> 20,
+        },
+        EndReason::Enforced(Cause::CriticalPressure) => LeaseEnd::CriticalPressure,
+        EndReason::IdleTtl => LeaseEnd::IdleTtl,
+        EndReason::Requested(signal) => LeaseEnd::Requested { signal },
+    };
+    // The helper has a status of its own only if it could not start the command.
+    if let Some(error) = failure
+        && end == LeaseEnd::Exited
+        && status.code() == Some(error.exit_code().into())
+    {
+        return Err(anyhow::Error::new(error).context(format!("{label} did not start")));
+    }
+    Ok(Ended {
+        label,
+        status,
+        end,
+        capsule,
+    })
 }
 fn forget(home: &Path, id: &str) -> Result<()> {
     Store::open(home)?
@@ -213,7 +348,7 @@ pub struct Lease {
     pub stdout: Option<pipe::Receiver>,
     stop: Stop,
     worker: Option<thread::JoinHandle<()>>,
-    done: oneshot::Receiver<Result<ExitStatus>>,
+    done: oneshot::Receiver<Result<Ended>>,
 }
 impl Lease {
     pub fn finished(&self) -> bool {
@@ -221,12 +356,12 @@ impl Lease {
             .as_ref()
             .is_none_or(thread::JoinHandle::is_finished)
     }
-    pub async fn wait(&mut self) -> Result<ExitStatus> {
-        let status = (&mut self.done)
+    pub async fn wait(&mut self) -> Result<Ended> {
+        let ended = (&mut self.done)
             .await
             .context("supervisor stopped unexpectedly")?;
         self.worker.take();
-        status
+        ended
     }
     pub async fn stop(&mut self) -> Result<()> {
         if self.worker.is_some() {
@@ -251,91 +386,52 @@ impl WatchdogCallback for Browser {
     fn on_pressure(&self, _: PressureLevel) {}
     fn on_soft_limit(&self, _: &LeaseHandle) {}
 }
-type Run = Box<dyn FnOnce(&mut SqliteStore) -> Result<(ExitStatus, EndReason)> + Send>;
-fn supervision(group: Group, budget: MemoryBudget, watch: Option<Watch>) -> Result<(Stop, Run)> {
-    let id = group.handle().lease_id.clone();
-    if cfg!(target_os = "macos") {
-        let config = SupervisorConfig {
-            engine: EngineConfig {
-                on_hard_limit: HardLimitAction::Terminate,
-                on_critical_pressure: CriticalPressureAction::Kill,
-                ..Default::default()
-            },
-            sample_interval: Duration::from_millis(100),
-            ..Default::default()
-        };
-        let callback: Arc<dyn WatchdogCallback> = match watch {
-            Some(w) => Arc::new(w),
-            None => Arc::new(Browser),
-        };
-        let supervisor = Supervisor::new(group, budget, config, SystemCollector, callback)?;
-        let signal = supervisor.stop_handle();
-        let stop = Stop {
-            id,
-            send: Arc::new(move || signal.stop(nix::libc::SIGTERM)),
-        };
-        Ok((
-            stop,
-            Box::new(move |db| {
-                let out = supervisor.run(db, &mut |_, _| Ok(()))?;
-                if let Some(err) = out.storage_error {
-                    eprintln!("lease storage error: {err}");
-                }
-                Ok((out.status, out.reason))
-            }),
-        ))
-    } else {
-        // SystemCollector returns UnsupportedPlatform on Linux. Keep the real
-        // group and identity tracker, without manufacturing memory samples.
-        let (tx, rx) = mpsc::channel();
-        let exited = tx.clone();
-        group.on_exit(move || {
-            let _ = exited.send(EndReason::Exited);
-        })?;
-        let stop = Stop {
-            id,
-            send: Arc::new(move || {
-                let _ = tx.send(EndReason::Requested(nix::libc::SIGTERM));
-            }),
-        };
-        Ok((stop, Box::new(move |db| track(group, budget, rx, db))))
-    }
-}
-fn track(
-    mut group: Group,
+fn supervise(
+    group: Group,
     budget: MemoryBudget,
-    rx: mpsc::Receiver<EndReason>,
-    db: &mut SqliteStore,
-) -> Result<(ExitStatus, EndReason)> {
-    let id = group.handle().lease_id.clone();
-    let mut idle = IdleTracker::default();
-    let start = Instant::now();
-    let result = (|| -> Result<EndReason> {
-        loop {
-            if group.observe()? {
-                db.record_progress(&id, LeaseState::Active, &group.members())?;
-            }
-            if matches!(group.poll_leader()?, Some(LeaderEvent::Exited)) {
-                return Ok(EndReason::Exited);
-            }
-            if budget.idle_ttl_secs > 0 {
-                let cpu = group
-                    .members()
-                    .into_iter()
-                    .filter_map(|p| Some((p, process::cpu_time(p.pid)?)));
-                if reaper::is_expired(&budget, idle.record(start.elapsed(), cpu)) {
-                    return Ok(EndReason::IdleTtl);
-                }
-            }
-            if let Ok(reason) = rx.recv_timeout(Duration::from_millis(100))
-                && (reason != EndReason::Exited
-                    || matches!(group.poll_leader()?, Some(LeaderEvent::Exited)))
-            {
-                return Ok(reason);
-            }
+    watch: Option<Watch>,
+) -> Result<Supervisor<Sensors>> {
+    let config = SupervisorConfig {
+        engine: EngineConfig {
+            on_hard_limit: HardLimitAction::Terminate,
+            on_critical_pressure: CriticalPressureAction::Kill,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let callback: Arc<dyn WatchdogCallback> = match watch {
+        Some(w) => Arc::new(w),
+        None => Arc::new(Browser),
+    };
+    Ok(Supervisor::new(group, budget, config, Sensors, callback)?.with_idle_warning(IDLE_WARNING))
+}
+
+/// Measures the running system. memcage cannot do that on Linux, where only the end
+/// of the command, the idle TTL and requests to stop are supervised.
+struct Sensors;
+impl Collector for Sensors {
+    fn footprint_bytes(&mut self, members: &[ProcessId]) -> memcage_core::Result<u64> {
+        if cfg!(target_os = "macos") {
+            SystemCollector.footprint_bytes(members)
+        } else {
+            Ok(0)
         }
-    })();
-    let status = group.terminate()?;
-    db.remove(&id)?;
-    Ok((status, result?))
+    }
+    fn pressure(&mut self) -> memcage_core::Result<PressureLevel> {
+        // Tests must not depend on how busy the machine is. The variable names a
+        // file, so that a test can change the level. Release builds ignore it.
+        #[cfg(debug_assertions)]
+        if let Some(path) = std::env::var_os("AGENTHUB_TEST_PRESSURE") {
+            return Ok(match std::fs::read_to_string(path)?.trim() {
+                "critical" => PressureLevel::Critical,
+                "warning" => PressureLevel::Warning,
+                _ => PressureLevel::Normal,
+            });
+        }
+        if cfg!(target_os = "macos") {
+            SystemCollector.pressure()
+        } else {
+            Ok(PressureLevel::Normal)
+        }
+    }
 }

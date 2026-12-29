@@ -15,6 +15,8 @@ fn hub(dir: &Path) -> Command {
         .env("AGENTHUB_HOME", dir.join("state"))
         .env("MEMCAGE_STATE_DIR", dir.join("runtime"))
         .env("MEMCAGE_CACHE_DIR", dir.join("cache"))
+        // Normal, whatever the pressure on this machine is.
+        .env("AGENTHUB_TEST_PRESSURE", "/dev/null")
         .env_remove("AGENTHUB_CONTROL")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
@@ -201,7 +203,7 @@ fn typed_exchange_and_failed_switch() -> Result<()> {
                 r.get::<_, i64>(2)?
             ))
         )?,
-        (0, 4096, 3277)
+        (600, 4096, 3277)
     );
     // No VCS repository here. Snapshot failure must leave the same ACP session alive.
     writeln!(child.stdin.take().unwrap(), "/switch gemini\nagain")?;
@@ -510,22 +512,218 @@ fn live_vm_when_configured() -> Result<()> {
     Ok(())
 }
 
+/// `hub attach --raw claude`, where `claude` is a shell script.
+fn raw(dir: &Path, script: &str) -> Result<Command> {
+    let tool = dir.join("claude");
+    fs::write(&tool, format!("#!/bin/sh\n{script}\n"))?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    let mut cmd = hub(dir);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .args(["attach", "--raw", "claude"]);
+    Ok(cmd)
+}
+fn repository(dir: &Path) -> Result<()> {
+    let commit = "init -q && git -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m first";
+    let status = Command::new("sh")
+        .args(["-c", &format!("git {commit}")])
+        .current_dir(dir)
+        .status()?;
+    ensure!(status.success(), "git failed");
+    Ok(())
+}
+fn capsules(home: &Path) -> Result<Vec<(String, bool)>> {
+    let db = hub_store::Store::open(&home.join("state"))?;
+    let mut rows = db.db.prepare("SELECT id,partial FROM capsules")?;
+    Ok(rows
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?)
+}
 #[test]
 fn raw_attach_uses_a_leased_pty() -> Result<()> {
     let t = tempfile::tempdir()?;
-    let tool = t.path().join("claude");
-    fs::write(
-        &tool,
-        "#!/bin/sh\ntest -t 0 && test -t 1 && test -t 2 && echo terminal\n",
-    )?;
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    let out = raw(
+        t.path(),
+        "test -t 0 && test -t 1 && test -t 2 && stty size && echo own > /dev/tty",
+    )?
+    .output()?;
+    ensure!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout)?;
+    assert_eq!(text.lines().collect::<Vec<_>>(), ["24 80", "own"]);
+    assert_eq!(count(t.path())?, 0);
+    Ok(())
+}
+#[test]
+fn raw_attach_follows_the_size_of_the_terminal() -> Result<()> {
+    use rustix::termios::{Winsize, tcsetwinsize};
+    let size = |ws_row, ws_col| Winsize {
+        ws_row,
+        ws_col,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let t = tempfile::tempdir()?;
+    let pty = nix::pty::openpty(None, None)?;
+    tcsetwinsize(&pty.slave, size(31, 101))?;
+    // The prompt has no newline, and has to be visible anyway.
+    let script = "trap 'stty size; exit 0' WINCH\nstty size\nprintf 'prompt> '\nwhile :; do sleep 0.02; done";
+    let mut child = raw(t.path(), script)?
+        .stdin(pty.slave.try_clone()?)
+        .stdout(pty.slave.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut screen = BufReader::new(fs::File::from(pty.master.try_clone()?));
+    let mut line = String::new();
+    screen.read_line(&mut line)?;
+    assert_eq!(line.trim(), "31 101");
+    let mut prompt = Vec::new();
+    screen.read_until(b'>', &mut prompt)?;
+    assert_eq!(prompt, b"prompt>");
+    tcsetwinsize(&pty.master, size(42, 142))?;
+    let hub = nix::unistd::Pid::from_raw(child.id().cast_signed());
+    nix::sys::signal::kill(hub, nix::sys::signal::Signal::SIGWINCH)?;
+    line.clear();
+    screen.read_line(&mut line)?;
+    assert_eq!(line.trim(), "42 142");
+    assert!(child.wait()?.success());
+    assert_eq!(count(t.path())?, 0);
+    Ok(())
+}
+#[test]
+fn raw_attach_explains_why_the_agent_ended() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let out = raw(t.path(), "echo last words; exit 3")?.output()?;
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "last words");
+    let error = String::from_utf8(out.stderr)?;
+    assert!(
+        error.contains("claude ended with exit status: 3"),
+        "{error}"
+    );
+    fs::write(t.path().join("claude"), "#!/no/such/shell\n")?;
     let out = hub(t.path())
         .env("PATH", format!("{}:/usr/bin:/bin", t.path().display()))
         .args(["attach", "--raw", "claude"])
         .output()?;
-    ensure!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8(out.stdout)?.trim(), "terminal");
+    let error = String::from_utf8(out.stderr)?;
+    assert!(error.contains("claude did not start"), "{error}");
     assert_eq!(count(t.path())?, 0);
+    Ok(())
+}
+#[test]
+fn only_critical_pressure_ends_an_agent_in_use() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    repository(t.path())?;
+    let level = t.path().join("pressure");
+    fs::write(&level, "warning")?;
+    let out = raw(t.path(), "sleep 1; echo done")?
+        .current_dir(t.path())
+        .env("AGENTHUB_TEST_PRESSURE", &level)
+        .output()?;
+    ensure!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), "done");
+
+    fs::write(&level, "critical")?;
+    let out = raw(t.path(), "sleep 60")?
+        .current_dir(t.path())
+        .env("AGENTHUB_TEST_PRESSURE", &level)
+        .output()?;
+    assert!(!out.status.success());
+    let error = String::from_utf8(out.stderr)?;
+    let saved = capsules(t.path())?;
+    assert_eq!(saved.len(), 1);
+    assert!(
+        error.contains(
+            "claude was terminated because the memory pressure of the system became critical"
+        ) && error.contains(&saved[0].0),
+        "{error}"
+    );
+    assert_eq!(count(t.path())?, 0);
+    Ok(())
+}
+/// Reads the messages of a shell until it reports a hibernation.
+fn hibernation(messages: &mut impl BufRead) -> Result<String> {
+    for line in messages.lines() {
+        let line = line?;
+        if line.contains("hibernated because") {
+            return Ok(line);
+        }
+    }
+    anyhow::bail!("the agent did not hibernate")
+}
+#[test]
+fn unused_agents_hibernate() -> Result<()> {
+    for reason in ["idle", "pressure"] {
+        let t = tempfile::tempdir()?;
+        let home = t.path();
+        repository(home)?;
+        configure(home, "codex", "acp", ACP)?;
+        let level = home.join("pressure");
+        // Present from the start, as on a machine that is always busy.
+        fs::write(&level, "warning")?;
+        if reason == "idle" {
+            let path = home.join("state/config.toml");
+            let text = fs::read_to_string(&path)?;
+            fs::write(
+                &path,
+                text.replace("harness_idle = 600", "harness_idle = 2"),
+            )?;
+        }
+        let mut child = hub(home)
+            .current_dir(home)
+            .env("AGENTHUB_TEST_PRESSURE", &level)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "hi")?;
+        let mut ready = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut ready)?;
+        assert_eq!(ready.trim(), "hello");
+        assert_eq!(count(home)?, 1);
+        if reason == "pressure" {
+            // Lower pressure counts after two seconds.
+            fs::write(&level, "normal")?;
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            assert_eq!(count(home)?, 1);
+            fs::write(&level, "warning")?;
+        }
+        let mut messages = BufReader::new(child.stderr.take().unwrap());
+        let line = hibernation(&mut messages)?;
+        assert!(line.contains(reason), "{line}");
+        assert_eq!(count(home)?, 0);
+        let saved = capsules(home)?;
+        assert_eq!(saved.len(), 1);
+        assert!(
+            !saved[0].1 && line.contains(&saved[0].0),
+            "{line} {saved:?}"
+        );
+        drop(input);
+        assert!(child.wait()?.success());
+    }
+    Ok(())
+}
+#[test]
+fn an_agent_that_disappears_is_explained_and_replaced() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path();
+    let body = "read -r a\necho '{\"id\":1,\"result\":{}}'\nread -r b\necho '{\"id\":2,\"result\":{\"sessionId\":\"s\"}}'\nread -r c\nexit 7";
+    configure(home, "codex", "acp", body)?;
+    let mut child = hub(home)
+        .current_dir(home)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    writeln!(child.stdin.take().unwrap(), "one\ntwo\n/quit")?;
+    let out = child.wait_with_output()?;
+    let error = String::from_utf8(out.stderr)?;
+    // Each prompt got a new agent, which said how it ended.
+    assert_eq!(
+        error.matches("codex ended with exit status: 7").count(),
+        2,
+        "{error}"
+    );
+    assert_eq!(count(home)?, 0);
     Ok(())
 }
 
