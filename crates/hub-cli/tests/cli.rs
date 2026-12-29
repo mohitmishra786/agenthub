@@ -492,6 +492,9 @@ fn live_vm_when_configured() -> Result<()> {
         return Ok(());
     }
     let t = tempfile::tempdir()?;
+    // Its sockets need paths below 104 bytes, which the usual temporary folder of
+    // macOS exceeds.
+    let vm = tempfile::tempdir_in("/private/tmp")?;
     fs::create_dir(t.path().join("project"))?;
     configure(
         t.path(),
@@ -502,6 +505,7 @@ fn live_vm_when_configured() -> Result<()> {
     let mut child = hub(t.path())
         .current_dir(t.path().join("project"))
         .env("MEMCAGE_MSB", msb.program())
+        .env("MSB_HOME", vm.path())
         .args(["--sandbox", &image])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

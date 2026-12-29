@@ -87,6 +87,12 @@ fn insert(db: &Connection, frame: &Frame, encoder: &mut Encoder) -> Result<i64> 
 }
 
 impl Store {
+    fn is_packed(&self, hash: &Digest) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM packed WHERE hash=?")?
+            .exists([hash])?)
+    }
     /// Reads a packed blob as `db` sees it.
     pub(super) fn packed(&self, db: &Connection, id: &str) -> Result<Option<Vec<u8>>> {
         let hash = digest(id)?;
@@ -177,6 +183,8 @@ impl Store {
                         frame.add(hash, &bytes);
                     }
                     Ok(Some(_)) => {}
+                    // An earlier record of this page had the same blob.
+                    Ok(None) if self.is_packed(&hash)? => {}
                     // Reported when somebody reads it. Nothing is lost by waiting.
                     Ok(None) | Err(_) => total.skipped += 1,
                 }
@@ -337,11 +345,14 @@ mod tests {
         scrub(&json!({"n":i,"text":body}).to_string())
     }
     fn fill(db: &Store, from: usize, to: usize) -> Result<Vec<String>> {
+        fill_from(db, "log", from, to)
+    }
+    fn fill_from(db: &Store, source: &str, from: usize, to: usize) -> Result<Vec<String>> {
         db.batch(|| {
             (from..to)
                 .map(|i| {
                     db.append(Record {
-                        source: "log",
+                        source,
                         offset: i as i64 + 1,
                         origin: "claude",
                         session: "s",
@@ -401,6 +412,21 @@ mod tests {
         assert_eq!(packed["blobs"], 900);
         assert!(packed["stored_bytes"].as_u64() < packed["unpacked_bytes"].as_u64());
         Ok(())
+    }
+    #[test]
+    fn repeated_records_are_not_reported_as_unreadable() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let mut db = Store::open(t.path())?;
+        // The blobs of the second log are packed while its records are on the page.
+        let ids = fill(&db, 0, 960)?;
+        fill_from(&db, "copy", 0, 60)?;
+        let report = db.maintain(Upkeep {
+            pack: true,
+            ..Default::default()
+        })?;
+        assert_eq!(report["pack"]["blobs"], 960);
+        assert_eq!(report["pack"]["skipped"], 0);
+        all_readable(&db, &ids)
     }
     #[test]
     fn a_crash_at_any_step_loses_nothing() -> Result<()> {
