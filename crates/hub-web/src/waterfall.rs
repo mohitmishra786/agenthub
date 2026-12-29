@@ -43,10 +43,10 @@ impl Slot {
     /// Remember where the page is now. Clicks and scripts can change it.
     async fn remember(&mut self) -> Result<()> {
         let worker = self.worker.as_mut().context("no browser")?;
-        self.page = Some(Page {
-            url: worker.cdp.page().await?,
-            mode: worker.mode,
-        });
+        let known = self.page.as_ref().map(|page| &page.url);
+        let url = worker.cdp.page(known).await?;
+        let mode = worker.mode;
+        self.page = Some(Page { url, mode });
         Ok(())
     }
 }
@@ -179,10 +179,10 @@ impl Engine {
                 let w = slot.worker.as_mut().context("no browser")?;
                 w.navigate(&url).await?;
                 let value = Self::interact(w, name, v, &self.cfg).await?;
-                if slot.remember().await.is_err() {
-                    let url = url.clone();
-                    slot.page = Some(Page { url, mode });
-                }
+                // This address was checked. A redirect can lead to another one.
+                let url = url.clone();
+                slot.page = Some(Page { url, mode });
+                let _ = slot.remember().await;
                 Ok::<_, anyhow::Error>(value)
             };
             match timeout(H2_TIMEOUT, run).await {

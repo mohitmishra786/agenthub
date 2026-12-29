@@ -104,6 +104,17 @@ async fn cdp_interception_and_masking() -> Result<()> {
     });
     let mut cdp = Cdp::connect(Arc::new(Config::default()), &format!("ws://{addr}")).await?;
     assert_eq!(cdp.open(&"http://localhost/".parse()?).await?, "ctx");
+    // The page went elsewhere while it loaded. Now it claims a loopback address,
+    // which a reload must not use.
+    let address = "http://localhost/".parse()?;
+    assert!(cdp.page(None).await.is_err());
+    assert!(
+        cdp.page(Some(&"http://localhost/other".parse()?))
+            .await
+            .is_err()
+    );
+    // Its own address is fine. A frame from elsewhere is enough to get here.
+    assert_eq!(cdp.page(Some(&address)).await?, address);
     assert_eq!(cdp.capture().await?, "png");
     drop(cdp);
     task.await?;

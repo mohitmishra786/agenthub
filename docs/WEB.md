@@ -19,7 +19,9 @@ a URL shows the current page. If that page has no layout or its browser ended
 after being idle, it is loaded again from its current address, and the answer
 contains `"re_rendered":true`. Clicks and typed values are not repeated, so such
 an image shows a fresh page and its refs need a new inspect. Inspect with
-`"layout":true` first to capture a state that you reached by actions. Ref IDs belong to the current document and can change after actions.
+`"layout":true` first to capture a state that you reached by actions. A local
+page that loaded a document from elsewhere, such as an embedded frame, and then
+changed its own address needs an explicit URL. Ref IDs belong to the current document and can change after actions.
 
 ## Browser isolation
 

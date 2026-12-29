@@ -160,15 +160,17 @@ impl Cdp {
         );
         Ok(v["result"]["value"].clone())
     }
-    /// The address of the current page, if it may be loaded once more.
-    pub async fn page(&mut self) -> Result<Url> {
+    /// The address of the current page, if it may be loaded once more. `known` is
+    /// the last address that was allowed.
+    pub async fn page(&mut self, known: Option<&Url>) -> Result<Url> {
         let href = self.eval("location.href").await?;
         let url = Url::parse(href.as_str().context("missing current URL")?)?;
-        // A page that has been elsewhere cannot ask for a loopback address, and
+        // A page that has been elsewhere cannot ask for a new loopback address, and
         // must not get one because of the reload either.
         let allowed = self.allow_local.load(std::sync::atomic::Ordering::Acquire);
         ensure!(
-            matches!(url.scheme(), "http" | "https") && (allowed || !fetch::local(&url)),
+            matches!(url.scheme(), "http" | "https")
+                && (allowed || !fetch::local(&url) || known == Some(&url)),
             "the current page cannot be loaded again, pass a url"
         );
         Ok(url)
