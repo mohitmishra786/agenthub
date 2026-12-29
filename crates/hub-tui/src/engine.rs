@@ -815,10 +815,10 @@ mod tests {
     #[test]
     fn an_unfinished_frame_is_shown_after_a_while() {
         let mut p = pane(false);
+        let start = Instant::now();
         p.write("\x1b[?2026hhalf");
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(p.screen().0[0], "");
         p.wait(|p| p.screen().0[0] == "half");
+        assert!(start.elapsed() >= Duration::from_millis(150));
     }
     #[test]
     fn scrolling_back_and_down_again() {
