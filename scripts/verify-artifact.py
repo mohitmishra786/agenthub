@@ -1,13 +1,19 @@
 """Smoke-test a built hub using only synthetic inputs in disposable storage."""
 import json
 import os
+import fcntl
 from pathlib import Path
 import plistlib
+import pty
+import re
+import select
 import sqlite3
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 
@@ -36,6 +42,55 @@ def agents(hub, home, env):
     assert json.loads(run("capsule", "list", "--json")) == []
     assert json.loads(run("gc", "--dry-run"))["dry_run"]
     print("Verified ah with both accounts, its sandbox and its telemetry")
+    workspace(home, env)
+
+
+def workspace(home, env):
+    """Runs two stand-ins in the workspace, on a terminal, and leaves it."""
+    codex = home / "bin/codex"
+    codex.write_text('#!/bin/sh\necho "codex on $TERM_PROGRAM"\nexec cat\n')
+    codex.chmod(0o700)
+    (home / "bin/claude").write_text('#!/bin/sh\necho "claude on $TERM_PROGRAM"\nexec cat\n')
+    env = {**env, "PATH": f"{home / 'bin'}:{env['PATH']}", "TERM": "xterm-256color"}
+    keys, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+    before = termios.tcgetattr(terminal)
+    seen = b""
+
+    def see(text):
+        nonlocal seen
+        end = time.monotonic() + 20
+        # Only changed cells are drawn, so spaces can be missing between words.
+        while text not in seen and text.replace(b" ", b"") not in re.sub(
+                rb"\x1b\[[0-9;?]*[A-Za-z]| ", b"", seen):
+            assert time.monotonic() < end, (text, seen[-2000:])
+            if select.select([keys], [], [], 0.05)[0]:
+                seen += os.read(keys, 65536)
+
+    start = time.monotonic()
+    ah = subprocess.Popen([home / "bin/ah"], cwd=home / "project", env=env, stdin=terminal,
+                          stdout=terminal, stderr=terminal, start_new_session=True)
+    see(b"Choose an agent below")
+    first = (time.monotonic() - start) * 1000
+    os.write(keys, b"claude\r")
+    see(b"claude on agenthub")
+    os.write(keys, b"\x1c/")
+    see(b"type a command")
+    os.write(keys, b"codex\r")
+    see(b"codex on agenthub")
+    os.write(keys, b"\x1cq")
+    see(b"\x1b[?1049l")
+    assert ah.wait(20) == 0
+    after = termios.tcgetattr(terminal)
+    # The kernel sets PENDIN itself whenever a terminal leaves the raw mode.
+    before[3] &= ~termios.PENDIN
+    after[3] &= ~termios.PENDIN
+    assert after == before
+    commands = subprocess.check_output(["ps", "-axo", "command"]).decode()
+    assert str(home / "bin/c") not in commands
+    os.close(keys)
+    os.close(terminal)
+    print(f"Verified the workspace with two agents, first frame after {first:.1f} ms")
 
 
 def verify(binary, home):
