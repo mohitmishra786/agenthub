@@ -194,7 +194,92 @@ fn kind(cfg: &Config, harness: &Harness) -> Option<HarnessKind> {
         HarnessKind::parse(base).ok()
     })
 }
-pub fn network(cfg: &Config, harness: &Harness) -> Result<NetworkMode> {
+/// How far an agent gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Native(NetworkMode),
+    /// Only listed hosts, through a proxy.
+    Listed,
+}
+impl std::str::FromStr for Reach {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s {
+            hub_schema::egress::MODE => Self::Listed,
+            _ => Self::Native(s.parse()?),
+        })
+    }
+}
+impl std::fmt::Display for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Native(mode) => mode.fmt(f),
+            Self::Listed => f.write_str(hub_schema::egress::MODE),
+        }
+    }
+}
+/// Sources of code and packages. All but the first two only hand out what is public.
+const COMMON: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "registry.npmjs.org",
+    "pypi.org",
+    "files.pythonhosted.org",
+];
+/// Local ports that an agent does not start without. Both choose a free one each time,
+/// so the rules cannot name it. OpenCode also connects to its own server there.
+pub(crate) fn local_rules(cfg: &Config, harness: &Harness) -> &'static str {
+    match kind(cfg, harness) {
+        Some(HarnessKind::GeminiCli) => {
+            "(allow network-bind (local ip \"localhost:*\"))\n\
+             (allow network-inbound (local ip \"localhost:*\"))\n"
+        }
+        Some(HarnessKind::OpenCode) => {
+            "(allow network-bind (local ip \"localhost:*\"))\n\
+             (allow network-inbound (local ip \"localhost:*\"))\n\
+             (allow network-outbound (remote ip \"localhost:*\"))\n"
+        }
+        _ => "",
+    }
+}
+/// The hosts that an agent with the network `allowlist` may reach.
+pub fn hosts(cfg: &Config, harness: &Harness, account: &Account) -> Vec<String> {
+    let own: &[&str] = match kind(cfg, harness) {
+        Some(HarnessKind::ClaudeCode) => &[
+            "api.anthropic.com",
+            "platform.claude.com",
+            "mcp-proxy.anthropic.com",
+        ],
+        Some(HarnessKind::Codex) => &[
+            "chatgpt.com",
+            "ab.chatgpt.com",
+            "api.openai.com",
+            "auth.openai.com",
+        ],
+        Some(HarnessKind::OpenCode) => &["opencode.ai", "models.opencode.ai", "models.dev"],
+        Some(HarnessKind::GeminiCli) => &[
+            "aicode.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ],
+        None => &[],
+    };
+    let mut all: Vec<String> = own.iter().chain(COMMON).map(|h| h.to_string()).collect();
+    all.extend(account.base_url.as_deref().and_then(crate::egress::host_of));
+    all.extend(cfg.allow_hosts.iter().cloned());
+    all
+}
+pub fn network(cfg: &Config, harness: &Harness) -> Result<Reach> {
     let own = cfg
         .presets
         .get(&harness.name)
@@ -202,7 +287,7 @@ pub fn network(cfg: &Config, harness: &Harness) -> Result<NetworkMode> {
     match cfg.harness_network.as_ref().or(own) {
         Some(mode) => Ok(mode.parse()?),
         // Every agent has to reach its model.
-        None => Ok(NetworkMode::Allow),
+        None => Ok(Reach::Native(NetworkMode::Allow)),
     }
 }
 /// How far the agent may use the login keychain: not at all, read or write.
@@ -222,6 +307,49 @@ pub fn keychain<'a>(cfg: &'a Config, launch: &Launch) -> &'a str {
         .get(&launch.harness.name)
         .and_then(|p| p.keychain.as_deref());
     own.unwrap_or(if needed { "read" } else { "none" })
+}
+
+/// What an agent in `dir` could reach, for people. Nothing starts and no key is read.
+pub fn describe(
+    cfg: &Config,
+    harness: &Harness,
+    account: &Account,
+    dir: &Path,
+) -> Result<serde_json::Value> {
+    let launch = Launch {
+        harness,
+        account,
+        relay: None,
+    };
+    let reach = network(cfg, harness)?;
+    let inside = resolve(&dir.canonicalize()?)?;
+    let a = access(cfg, &launch, &resolve(&project(dir)?)?, &inside)?;
+    let mut deny: Vec<_> = [".ssh", ".aws", ".gnupg", "Library/Keychains"]
+        .iter()
+        .map(|name| home().map(|h| h.join(name)))
+        .collect::<Result<_>>()?;
+    deny.push(resolve(&std::path::absolute(&cfg.home)?)?);
+    deny.extend(a.deny);
+    let list = |mut all: Vec<PathBuf>| {
+        all.retain(|p| p.exists());
+        all.sort();
+        all.dedup();
+        all
+    };
+    Ok(serde_json::json!({
+        "agent": harness.name,
+        "write": list(a.write),
+        "read": list(a.read),
+        "deny": list(deny),
+        "network": reach.to_string(),
+        "local_servers": match reach {
+            Reach::Native(NetworkMode::Allow | NetworkMode::Localhost) => true,
+            Reach::Native(_) => false,
+            Reach::Listed => local_rules(cfg, harness).contains("outbound"),
+        },
+        "hosts": (reach == Reach::Listed).then(|| hosts(cfg, harness, account)),
+        "keychain": keychain(cfg, &launch),
+    }))
 }
 
 /// `inside` is the folder of the project that the agent starts in.

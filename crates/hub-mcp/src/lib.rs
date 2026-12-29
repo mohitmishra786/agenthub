@@ -169,7 +169,8 @@ fn permitted(cfg: &Config, name: &str, v: &Value) -> Result<()> {
     // Without a URL, a tool looks at the page that is already open.
     let local = || v["url"].as_str().is_none_or(hub_web::fetch::loopback);
     let allowed = match cfg.reach.as_deref() {
-        None | Some("allow") => true,
+        // Each address is checked before a connection to it.
+        None | Some("allow" | hub_schema::egress::MODE) => true,
         Some("localhost") => name.starts_with("ui_") && local(),
         Some(_) => false,
     };

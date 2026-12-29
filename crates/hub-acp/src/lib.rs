@@ -76,7 +76,9 @@ fn prepare(
     let mut inner = cfg.clone();
     // The tools of the hub must not be a way around the limits of the agent.
     if !cfg.unconfined && cfg.sandbox.is_none() {
-        inner.reach = Some(preset::network(cfg, h)?.to_string());
+        let reach = preset::network(cfg, h)?;
+        inner.reach = Some(reach.to_string());
+        inner.hosts = (reach == preset::Reach::Listed).then(|| preset::hosts(cfg, h, &account));
     }
     inner.harness.clone_from(&h.name);
     inner.account = Some((account.mode, account.profile.clone()));
@@ -495,6 +497,15 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
     }
     Ok(())
 }
+/// Names the hosts that the allowlist refused. An error names them itself.
+fn refused(name: &str, ended: &Result<Option<Ended>>) {
+    if let Ok(Some(ended)) = ended
+        && ended.success().is_ok()
+        && let Some(text) = &ended.refused
+    {
+        hub_schema::notice(&format!("{name}: {text}"));
+    }
+}
 /// Runs the command line of a harness with the user's own arguments.
 pub async fn launch(
     cfg: &Config,
@@ -509,7 +520,9 @@ pub async fn launch(
     // Someone may be reading the screen, so there is no idle limit.
     let (job, _relay) = job(cfg, h, all, Purpose::Direct, watch, 0)?;
     if !terminal {
-        return on_pipes(cfg, job).await;
+        let ended = on_pipes(cfg, job).await;
+        refused(&h.name, &ended);
+        return ended;
     }
     let news = std::sync::Arc::new(std::sync::Mutex::new(None));
     let tell = news.clone();
@@ -528,6 +541,7 @@ pub async fn launch(
     let ended = on_terminal(cfg, job).await;
     watcher.abort();
     // The screen belonged to the agent until now.
+    refused(&h.name, &ended);
     if let Some(path) = news.lock().unwrap().take() {
         hub_schema::notice(&format!(
             "{} reached its limit. The handoff is in {}\n`ah handoff --to HARNESS` continues the work elsewhere",

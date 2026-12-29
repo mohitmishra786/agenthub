@@ -4,43 +4,10 @@ use async_trait::async_trait;
 use hub_redact::clean;
 use hub_schema::Config;
 use reqwest::Url;
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
-pub fn allowed(cfg: &Config, ip: IpAddr, explicit_local: bool) -> bool {
-    let ip = ip.to_canonical();
-    if ip.is_loopback() {
-        return explicit_local
-            && (ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                || ip == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-    }
-    if ip.is_multicast() || ip.is_unspecified() {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(a) => {
-            if a.is_link_local()
-                || a.is_broadcast()
-                || a.octets()[0] == 0
-                || a.octets()[0] >= 240
-                || a.octets() == [100, 100, 100, 200]
-            {
-                return false;
-            }
-            (!a.is_private() && !(a.octets()[0] == 100 && (64..128).contains(&a.octets()[1])))
-                || cfg.allow_private.contains(&ip)
-        }
-        IpAddr::V6(a) => {
-            if a.is_unicast_link_local() || a.segments() == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254] {
-                return false;
-            }
-            !a.is_unique_local() || cfg.allow_private.contains(&ip)
-        }
-    }
-}
+pub use hub_schema::egress::reachable as allowed;
 /// Whether an address stays on this machine.
 pub fn loopback(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| {
@@ -67,6 +34,12 @@ pub async fn validate(cfg: &Config, url: &Url, allow_local: bool) -> Result<Sock
     );
     ensure!(!local(url) || allow_local, "loopback redirect blocked");
     let port = url.port_or_known_default().context("missing port")?;
+    ensure!(
+        cfg.hosts
+            .as_ref()
+            .is_none_or(|list| hub_schema::egress::permits(list, host, port)),
+        "{host}:{port} is not among the allowed hosts of this agent"
+    );
     let addrs = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host, port)),
@@ -273,6 +246,7 @@ mod tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use std::net::IpAddr;
     struct Redirect(&'static str);
     #[async_trait]
     impl HttpFetcher for Redirect {

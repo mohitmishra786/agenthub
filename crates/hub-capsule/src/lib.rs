@@ -1,5 +1,6 @@
 //! Hibernation commits the capsule before releasing any live process.
 mod denials;
+pub mod egress;
 pub mod isolation;
 pub mod lease;
 pub mod preset;

@@ -177,6 +177,11 @@ impl Engine {
             }
         }
         let remote = !fetch::local(&url);
+        // A page can open connections that nobody checks, such as WebRTC.
+        ensure!(
+            !remote || self.cfg.hosts.is_none(),
+            "with the network `allowlist`, a browser opens only listed ports of localhost, and web_fetch reads pages without one"
+        );
         let mut errors = vec![];
         let paint = name == "ui_screenshot" || v["layout"] == true;
         let modes = match &slot.page {

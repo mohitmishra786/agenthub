@@ -5,6 +5,7 @@ mod gc;
 mod handoff;
 mod init;
 mod launch;
+mod sandbox;
 mod skills;
 mod statusline;
 mod telemetry;
@@ -40,8 +41,9 @@ struct Cli {
     /// Run in an OCI image through memcage and msb.
     #[arg(long, global = true, value_name = "IMAGE")]
     sandbox: Option<String>,
-    /// Network of the agent (allow by default) or guest (deny by default).
-    #[arg(long,global=true,value_parser=["deny","localhost","allow"])]
+    /// Network of the agent (allow by default) or guest (deny by default). `allowlist`
+    /// opens only the hosts that `ah sandbox status` shows.
+    #[arg(long,global=true,value_parser=["deny","localhost","allowlist","allow"])]
     net: Option<String>,
     /// API account from [auth.profiles] in config.toml. `workspace` and `build` select
     /// a sandbox profile instead.
@@ -92,6 +94,11 @@ enum Command {
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
+    },
+    /// Show what the agents can reach, or open a path or host for them.
+    Sandbox {
+        #[command(subcommand)]
+        command: sandbox::Sandbox,
     },
     /// Show the skills that the agents see.
     Skills {
@@ -283,6 +290,10 @@ impl Cli {
         }
         if let Some(net) = &self.net {
             if cfg.sandbox.is_some() {
+                anyhow::ensure!(
+                    net != hub_schema::egress::MODE,
+                    "a guest supports --net deny and --net allow"
+                );
                 cfg.sandbox_network.clone_from(net);
             } else {
                 cfg.harness_network = Some(net.clone());
@@ -584,6 +595,7 @@ fn main() -> anyhow::Result<ExitCode> {
         Some(Command::Skills {
             command: SkillsCommand::List { json },
         }) => skills::list(&Config::load()?, json)?,
+        Some(Command::Sandbox { command }) => sandbox::run(command)?,
         Some(Command::Shell) => runtime()?.block_on(hub_acp::shell(configured()?))?,
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(configured()?))?,
         None => {

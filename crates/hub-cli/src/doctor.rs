@@ -284,6 +284,12 @@ impl Report {
                 let own = cfg.presets.get(h.name()).and_then(|p| p.network.as_deref());
                 let network = cfg.harness_network.as_deref().or(own).unwrap_or("allow");
                 match (&s.kind, &s.closed) {
+                    (Kind::Remote, _) if network == hub_schema::egress::MODE => self.add(
+                        &name,
+                        "warning",
+                        "Remote server, and the network of the agent is allowlist",
+                        "Run ah sandbox allow --host with the host of this server, unless it is open.",
+                    ),
                     (Kind::Remote, _) if network != "allow" => self.add(
                         &name,
                         "warning",
@@ -441,7 +447,7 @@ pub fn run(as_json: bool) {
             "invalid profile"
         );
         if let Some(net) = &cfg.harness_network {
-            net.parse::<NetworkMode>()?;
+            net.parse::<hub_capsule::preset::Reach>()?;
         }
         ensure!(
             matches!(

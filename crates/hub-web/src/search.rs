@@ -6,7 +6,7 @@ use hub_store::Store;
 use reqwest::Url;
 use serde_json::{Value, json};
 
-async fn provider(cfg: &Config, name: &str, key: &str, q: &str) -> Result<Value> {
+fn address(cfg: &Config, name: &str) -> Result<Url> {
     let default = match name {
         "exa" => "https://api.exa.ai/search",
         "parallel" => "https://api.parallel.ai/v1beta/search",
@@ -24,6 +24,10 @@ async fn provider(cfg: &Config, name: &str, key: &str, q: &str) -> Result<Value>
         url.scheme() == "https" || crate::fetch::local(&url),
         "insecure search service"
     );
+    Ok(url)
+}
+async fn provider(cfg: &Config, name: &str, key: &str, q: &str) -> Result<Value> {
+    let url = address(cfg, name)?;
     let c = client(cfg, &url, true).await?;
     let request = match name {
         "exa" => c
@@ -98,6 +102,17 @@ async fn search_with(
     }
     if result.is_none() {
         for name in &cfg.providers {
+            if let Some(list) = &cfg.hosts {
+                let url = address(cfg, name)?;
+                let (host, port) = (url.host_str(), url.port_or_known_default());
+                if !host
+                    .zip(port)
+                    .is_some_and(|(h, p)| hub_schema::egress::permits(list, h, p))
+                {
+                    failures.push(format!("{name}: its host is not in allow_hosts"));
+                    continue;
+                }
+            }
             let Some(key) = key_for(name) else { continue };
             match provider(cfg, name, &key, &q).await {
                 Ok(hits) => {

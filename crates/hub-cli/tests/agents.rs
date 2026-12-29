@@ -213,6 +213,123 @@ fn network_denial_covers_sockets_and_tools() -> Result<()> {
     assert_eq!(text(&out).0, "");
     Ok(())
 }
+#[test]
+fn the_allowlist_is_the_only_way_out() -> Result<()> {
+    let h = Home::new()?;
+    let (listed, other) = (
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+    );
+    let (open, closed) = (listed.local_addr()?.port(), other.local_addr()?.port());
+    let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"web_fetch","arguments":{"url":"https://192.0.2.7/x"}}});
+    let page = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui_inspect","arguments":{"url":format!("http://127.0.0.1:{closed}/")}}});
+    h.tool("client", CLIENT)?;
+    h.tool(
+        "codex",
+        &format!(
+            "case \"$HTTPS_PROXY\" in http://ah:*@127.0.0.1:*) echo proxy;; esac\n\
+             curl -sS -m 5 https://blocked.example/ 2>&1 | grep -o 'response 403'\n\
+             curl -s -m 5 http://blocked.example/ | grep -o 'sandbox allow --host blocked.example'\n\
+             curl -s -m 5 --noproxy '*' http://127.0.0.1:{closed}/ || echo direct $?\n\
+             curl -s -m 5 --noproxy '*' http://192.0.2.7/ || echo direct $?\n\
+             nc -z -w 2 127.0.0.1 {open} 2>/dev/null && echo open\n\
+             nc -z -w 2 127.0.0.1 {closed} 2>/dev/null && echo closed\n\
+             nslookup -timeout=1 -retry=0 example.org 8.8.8.8 >/dev/null 2>&1 && echo dns\n\
+             client '{call}'\nclient '{page}'\nexit 0"
+        ),
+    )?;
+    let out = h
+        .ah(&["codex", "--net", "allowlist"])
+        .env(
+            "AGENTHUB_CONFIG_ALLOW_HOSTS",
+            format!("[\"localhost:{open}\"]"),
+        )
+        .output()?;
+    let (stdout, stderr) = text(&out);
+    let plain: Vec<_> = stdout.lines().filter(|l| !l.starts_with('{')).collect();
+    assert_eq!(
+        plain,
+        [
+            "proxy",
+            "response 403",
+            "sandbox allow --host blocked.example",
+            "direct 7",
+            "direct 7",
+            "open"
+        ],
+        "{stdout} {stderr}"
+    );
+    let replies = answers(&stdout);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 11);
+    for reply in [&replies[2], &replies[5]] {
+        assert!(
+            reply.to_string().contains("not among the allowed hosts"),
+            "{stdout}"
+        );
+    }
+    assert!(
+        stderr.contains("refused blocked.example:443, blocked.example:80"),
+        "{stderr}"
+    );
+    let out = h.ah(&["sandbox", "status", "codex"]).output()?;
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.contains("network   allow") && stdout.contains("blocked.example:443 (not in"),
+        "{stdout}"
+    );
+    // A guest and an unconfined agent cannot have it.
+    for other in [["--no-sandbox", "codex"], ["--sandbox=image", "codex"]] {
+        let mut args = vec!["--net", "allowlist"];
+        args.extend(other);
+        assert!(!h.ah(&args).output()?.status.success());
+    }
+    Ok(())
+}
+#[test]
+fn a_path_is_opened_after_a_look_at_the_change() -> Result<()> {
+    let h = Home::new()?;
+    let data = h.path.join("data");
+    fs::create_dir(&data)?;
+    fs::create_dir(h.path.join(".ssh"))?;
+    fs::write(data.join("a"), "hello")?;
+    h.tool("codex", "cat \"$HOME/data/a\" 2>/dev/null\nexit 0")?;
+    let run = || -> Result<String> { Ok(text(&h.ah(&["codex"]).output()?).0) };
+    assert_eq!(run()?, "");
+    let allow = |args: &[&str]| -> Result<(bool, String)> {
+        let out = h
+            .ah(&["sandbox", "allow"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        let (stdout, stderr) = text(&out);
+        Ok((out.status.success(), stdout + &stderr))
+    };
+    let path = data.to_str().unwrap();
+    let (done, shown) = allow(&[path])?;
+    assert!(
+        !done && shown.contains("+harness_read = [") && shown.contains("--yes"),
+        "{shown}"
+    );
+    assert_eq!(run()?, "");
+    assert!(allow(&[path, "--yes"])?.0);
+    assert_eq!(run()?, "hello");
+    assert!(allow(&[path])?.1.contains("already"));
+    assert!(allow(&["--host", "*.example.org", "--yes"])?.0);
+    let ssh = h.path.join(".ssh");
+    for bad in [
+        &[ssh.to_str().unwrap(), "--yes"][..],
+        &[h.path.to_str().unwrap(), "--yes"],
+        &["--host", "https://a.org", "--yes"],
+        &["--host", "*", "--yes"],
+    ] {
+        assert!(!allow(bad)?.0, "{bad:?}");
+    }
+    let out = h.ah(&["sandbox", "status", "claude", "--json"]).output()?;
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let read = v["agents"][0]["read"].to_string();
+    assert!(read.contains("/data") && v["agents"].as_array().unwrap().len() == 1);
+    Ok(())
+}
 /// A program that calls tools of the hub from inside an agent.
 const CLIENT: &str = r#"
 {

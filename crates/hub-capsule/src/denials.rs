@@ -22,7 +22,8 @@ const BROWSERS: &[&str] = &[
 /// Folders whose protection no setting can lift.
 const SECRETS: &[&str] = &["/.ssh", "/.aws", "/.gnupg", "/Library/Keychains"];
 
-pub(crate) fn explain(id: &str, seconds: u64, skills: &[PathBuf]) -> Vec<String> {
+/// `listed` is about agents that only reach a proxy.
+pub(crate) fn explain(id: &str, seconds: u64, skills: &[PathBuf], listed: bool) -> Vec<String> {
     if !cfg!(target_os = "macos") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return vec![];
     }
@@ -52,11 +53,11 @@ pub(crate) fn explain(id: &str, seconds: u64, skills: &[PathBuf]) -> Vec<String>
     let text = rx.recv_timeout(LIMIT).unwrap_or_default();
     let _ = child.kill();
     let _ = child.wait();
-    summarize(&text, skills)
+    summarize(&text, skills, listed)
 }
 /// The most telling denials as advice. Most programs also try things that they do
 /// not need, so services and attributes are left out.
-fn summarize(log: &str, skills: &[PathBuf]) -> Vec<String> {
+fn summarize(log: &str, skills: &[PathBuf], listed: bool) -> Vec<String> {
     let mut found: Vec<(u8, String)> = vec![];
     for line in log.lines() {
         let Some((process, rest)) = line
@@ -76,7 +77,25 @@ fn summarize(log: &str, skills: &[PathBuf]) -> Vec<String> {
         let secret = SECRETS
             .iter()
             .any(|s| target.ends_with(s) || target.contains(&format!("{s}/")));
-        let (rank, text) = if operation.starts_with("network") {
+        let (rank, text) = if listed && operation.starts_with("network") && target.starts_with('/')
+        {
+            // Sockets of services, such as the one that looks up names.
+            continue;
+        } else if listed && target.starts_with("local:") {
+            (
+                1,
+                format!(
+                    "the sandbox denied {process} a local port ({target}). Name the port in allow_hosts, as in localhost:3000"
+                ),
+            )
+        } else if listed && operation.starts_with("network") {
+            (
+                1,
+                format!(
+                    "the sandbox denied {process} a direct connection ({target}). With --net allowlist, programs have to use the proxy in HTTPS_PROXY"
+                ),
+            )
+        } else if operation.starts_with("network") {
             (
                 1,
                 format!(
@@ -167,12 +186,12 @@ id
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: 2.1.355(12) deny(1) file-read-data /dev
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: 2.1.355(12) deny(1) file-read-data /Users/me/Library/Application Support/Google/Chrome
 ";
-        let advice = summarize(log, &[]);
+        let advice = summarize(log, &[], false);
         assert_eq!(advice.len(), 3, "{advice:?}");
         assert!(!format!("{advice:?}").contains("2.1.355"));
         assert!(advice[0].contains("curl") && advice[0].contains("--net allow"));
         assert!(advice[1].contains("/Users/me/My notes/a") && advice[1].contains("--allow-read"));
         assert!(advice[2].contains(".ssh/id") && advice[2].contains("always protected"));
-        assert!(summarize("", &[]).is_empty());
+        assert!(summarize("", &[], true).is_empty());
     }
 }

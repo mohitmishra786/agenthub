@@ -24,7 +24,7 @@ dom_smoothie = "0.20"
 html-to-markdown-rs = {version="4.2",default-features=false}
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
-base64 = "0.22"
+base64.workspace = true
 async-trait = "0.1"
 regex.workspace = true
 

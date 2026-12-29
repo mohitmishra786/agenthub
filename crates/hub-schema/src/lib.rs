@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 pub mod auth;
+pub mod egress;
 pub use auth::{Account, AuthMode, Choice, Harness};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +119,23 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Replace a file in one step. For caches, which can be written again.
 pub fn cache_write(path: &Path, bytes: &[u8]) -> Result<()> {
     write(path, bytes, false)
+}
+/// Adds a line to a private file. A full one makes room by becoming `NAME.1`.
+pub fn cache_append(path: &Path, line: &str, limit: u64) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    private_dir(path.parent().context("no parent")?)?;
+    if fs::metadata(path).is_ok_and(|m| m.len() >= limit) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        fs::rename(path, old)?;
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(line.as_bytes())?;
+    Ok(())
 }
 fn write(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     use std::io::Write;
@@ -349,20 +367,25 @@ pub struct Config {
     /// Agents may look at the project and not change it.
     #[serde(skip)]
     pub read_only: bool,
-    /// An agent works without a user who could answer its questions.
-    #[serde(skip)]
     /// Nobody asked for this run, so it says nothing to the user.
+    #[serde(skip)]
     pub quiet: bool,
+    /// An agent works without a user who could answer its questions.
     #[serde(skip)]
     pub unattended: bool,
     /// Network access of the agent on whose behalf this process acts.
     #[serde(skip)]
     pub reach: Option<String>,
+    /// The only hosts that this agent may reach, with `--net allowlist`.
+    #[serde(skip)]
+    pub hosts: Option<Vec<String>>,
     /// Account and profile of that agent.
     #[serde(skip)]
     pub account: Option<(AuthMode, Option<String>)>,
     pub harness_profile: String,
     pub harness_network: Option<String>,
+    /// Hosts that agents with the network `allowlist` may reach in addition.
+    pub allow_hosts: Vec<String>,
     pub browser_network: String,
     pub sandbox_network: String,
     pub harness_read: Vec<PathBuf>,
@@ -418,9 +441,11 @@ impl Default for Config {
             quiet: false,
             unattended: false,
             reach: None,
+            hosts: None,
             account: None,
             harness_profile: "workspace".into(),
             harness_network: None,
+            allow_hosts: vec![],
             browser_network: "localhost".into(),
             sandbox_network: "deny".into(),
             harness_read: vec![],
@@ -534,6 +559,7 @@ impl Config {
         );
         cfg.workspace.prefix_byte()?;
         cfg.handoff.check()?;
+        egress::check(&cfg.allow_hosts)?;
         cfg.check_accounts()?;
         Ok(cfg)
     }

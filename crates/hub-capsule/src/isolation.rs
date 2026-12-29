@@ -1,8 +1,9 @@
 //! Compose memcage's policy, cache and VM APIs without implementing a sandbox here.
+use crate::egress::Proxy;
 use crate::skills::Made;
 use crate::{
     lease::{self, Job},
-    preset::{self, Launch},
+    preset::{self, Launch, Reach},
 };
 use anyhow::{Context, Result, ensure};
 use hub_schema::Config;
@@ -30,6 +31,7 @@ pub(crate) struct Resources {
     scratch: Option<Scratch>,
     slot: Option<std::fs::File>,
     made: Made,
+    pub(crate) proxy: Option<Proxy>,
 }
 
 fn options(cfg: &Config, profile: SandboxProfile) -> Result<PolicyOptions> {
@@ -162,7 +164,11 @@ impl Job {
             "invalid harness profile"
         );
         let mut opts = options(cfg, profile)?;
-        opts.network = preset::network(cfg, launch.harness)?;
+        let reach = preset::network(cfg, launch.harness)?;
+        opts.network = match reach {
+            Reach::Native(mode) => mode,
+            Reach::Listed => NetworkMode::Deny,
+        };
         let folder = self.workdir.canonicalize()?;
         let root = if cfg!(target_os = "macos") || cfg.sandbox.is_some() || cfg.clone_workspace {
             preset::project(&folder)?
@@ -197,6 +203,10 @@ impl Job {
             self.project = root;
         }
         if let Some(image) = &cfg.sandbox {
+            ensure!(
+                reach != Reach::Listed || cfg.sandbox_network == "deny",
+                "the allowlist does not work in a guest. Use sandbox_network = \"deny\", or no --sandbox"
+            );
             let mut spec = spec(self, SandboxTier::MicroVm)?;
             spec.read_write_paths.push(self.project.clone());
             let mut vm = VmSpec::new(&spec, image)?;
@@ -222,7 +232,7 @@ impl Job {
             self.command = MsbBackend::locate()?.command(&vm)?;
         } else {
             let mut spec = spec(self, SandboxTier::NativeSeatbelt)?;
-            let access = if cfg!(target_os = "macos") {
+            let mut access = if cfg!(target_os = "macos") {
                 preset::access(
                     cfg,
                     launch,
@@ -243,6 +253,16 @@ impl Job {
                 minimal_env(&mut self.command, preset::LOCATIONS);
             }
             preset::environment(&mut self.command, cfg, launch);
+            if reach == Reach::Listed {
+                let hosts = preset::hosts(cfg, launch.harness, launch.account);
+                let proxy = Proxy::open(cfg, &launch.harness.name, hosts)?;
+                self.command.envs(proxy.environment());
+                access.rules.push_str(&proxy.rules());
+                access
+                    .rules
+                    .push_str(preset::local_rules(cfg, launch.harness));
+                self.resources.proxy = Some(proxy);
+            }
             self.command.env("TMPDIR", &tmp);
             spec.read_write_paths.push(resolve(&tmp)?);
             for m in caches.mounts() {

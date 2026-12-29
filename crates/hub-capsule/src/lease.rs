@@ -234,6 +234,7 @@ impl Job {
         })?;
         let watch = self.watch;
         let skills = self.skills;
+        let refused = self.resources.proxy.as_ref().map(|p| p.report());
         let confined = !self.policy.is_empty() && watch.is_some();
         let program = self.command.get_program().to_string_lossy().into_owned();
         let started = Instant::now();
@@ -321,9 +322,13 @@ impl Job {
                             .unwrap_or_default();
                         // Interrupted agents have no other cause.
                         if confined && !matches!(ended.status.code(), Some(130 | 143) | None) {
+                            let seconds = started.elapsed().as_secs() + 2;
                             ended.hints =
-                                denials::explain(&key, started.elapsed().as_secs() + 2, &skills);
+                                denials::explain(&key, seconds, &skills, refused.is_some());
                         }
+                    }
+                    if let Ok(ended) = &mut ended {
+                        ended.refused = refused.and_then(|report| report());
                     }
                     let _ = tx.send(ended);
                 })?;
@@ -358,6 +363,8 @@ pub struct Ended {
     pub errors: String,
     /// What the sandbox denied to an agent that failed.
     pub hints: Vec<String>,
+    /// Hosts that the allowlist refused.
+    pub refused: Option<String>,
 }
 impl Ended {
     /// Fails with the reason unless the command itself reported success.
@@ -385,7 +392,7 @@ impl fmt::Display for Ended {
         if let Some(id) = &self.capsule {
             write!(f, ". Handoff capsule: {id}")?;
         }
-        for hint in &self.hints {
+        for hint in self.refused.iter().chain(&self.hints) {
             write!(f, "\n  {hint}")?;
         }
         Ok(())
@@ -486,6 +493,7 @@ fn finish(
         capsule,
         errors: String::new(),
         hints: vec![],
+        refused: None,
     })
 }
 /// Reserves the right to run one more agent. It ends with the returned file.
