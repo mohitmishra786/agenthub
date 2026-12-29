@@ -115,7 +115,7 @@ uses `Lease::spawn_on_terminal`, so the agent has its own session and a
 controlling terminal. The terminal starts with the size of the one that `hub`
 runs in, or 80 by 24 without one, and follows later changes.
 
-The supervisor samples every 100 ms on macOS and runs on a dedicated thread.
+The supervisor samples every 250 ms on macOS and runs on a dedicated thread.
 What happens to an agent depends on whether it is in use, which means during a
 turn, a one-shot run or a raw terminal:
 

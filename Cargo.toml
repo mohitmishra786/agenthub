@@ -62,3 +62,8 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
 toml = "1"
 hub-web = { path = "crates/hub-web" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

@@ -9,7 +9,7 @@ full browser resident.
 [memcage v0.1.1](https://github.com/mohitmishra786/memcage/tree/v0.1.1)
 supervises harnesses and ephemeral browsers. On macOS, Seatbelt controls
 native access and a watchdog samples physical footprint and VM pressure
-every 100 ms. Linux keeps POSIX leases, crash recovery and cancellation.
+every 250 ms. Linux keeps POSIX leases, crash recovery and cancellation.
 Linux native workloads lack filesystem, network and memory enforcement.
 Run trusted native code only there. Real browser launch requires macOS.
 
@@ -55,15 +55,16 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 
 | Command | Behaviour |
 | --- | --- |
-| `ah claude` | Run an agent: `claude`, `codex`, `opencode`, `gemini` or one from `[harnesses]`. |
+| `ah claude` | Run an agent: `claude`, `codex`, `opencode`, `gemini`, `antigravity` or one from `[harnesses]`. |
 | `ah auth status` | Show the account of each agent without keys. |
+| `ah skills list` | List the skills that each agent sees, and links that stay closed. |
 | `ah telemetry` | Summarize tools, tokens, caches, memory, hooks and delegations. |
 | `ah trace rebuild` | Fill the index of changed files from the logs of all agents. |
 | `ah capsule list` | List handoff capsules. `ah capsule delete ID` deletes one. |
 | `hub` | Interactive shell. Use `/switch gemini` or `/quit` in a Git worktree. |
 | `hub doctor [--json]` | Inspect permissions, SQLite, OTLP, tools, logs, search credentials and runtime capabilities without changing state. |
 | `hub init [--dry-run]` | Preview MCP, hook and OTLP snippets for all four harnesses. |
-| `hub init --write ./snippets` | Create six vendor snippets and an optional LaunchAgent plist in a review directory. |
+| `hub init --write ./snippets` | Create the vendor snippets and an optional LaunchAgent plist in a review directory. |
 | `hub daemon` | Listen on `127.0.0.1:4318` (`otlp_port`), poll local vendor logs and pack the archive when idle. |
 | `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |

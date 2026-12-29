@@ -611,3 +611,224 @@ fn many_programs_share_one_store() -> Result<()> {
     assert_eq!(count("SELECT count(*) FROM cards")?, 4 * ROUNDS as i64);
     Ok(())
 }
+
+/// A home directory with skills that are shared through links, as people set them up.
+fn with_skills(h: &Home) -> Result<()> {
+    let skill = |path: &str| -> Result<()> {
+        let dir = h.path.join(path);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), format!("skill {path}"))?;
+        Ok(())
+    };
+    skill(".agents/skills/shared")?;
+    skill("dotfiles/linked")?;
+    skill("dotfiles/neighbour")?;
+    for dir in [
+        ".claude/skills",
+        ".codex/skills",
+        ".config/opencode/skills",
+        ".gemini/skills",
+        ".ssh",
+        "Documents",
+    ] {
+        fs::create_dir_all(h.path.join(dir))?;
+    }
+    fs::write(h.path.join(".ssh/id"), "secret")?;
+    fs::write(h.path.join("Documents/letter"), "private")?;
+    symlink(
+        "../../.agents/skills/shared",
+        h.path.join(".claude/skills/shared"),
+    )?;
+    symlink(
+        "../../dotfiles/linked",
+        h.path.join(".claude/skills/linked"),
+    )?;
+    // Two links, as tools create them that install a skill for several agents.
+    symlink(
+        "../../../.claude/skills/linked",
+        h.path.join(".config/opencode/skills/linked"),
+    )?;
+    symlink(
+        "../../.claude/skills/linked",
+        h.path.join(".gemini/skills/linked"),
+    )?;
+    symlink(
+        "../../.claude/skills/linked",
+        h.path.join(".codex/skills/linked"),
+    )?;
+    symlink("../../.ssh", h.path.join(".agents/skills/keys"))?;
+    symlink("../..", h.path.join(".agents/skills/everything"))?;
+    symlink("../../Documents", h.path.join(".agents/skills/letters"))?;
+    symlink("../../gone", h.path.join(".agents/skills/gone"))?;
+    // A project that somebody else wrote.
+    skill("work/.agents/skills/local")?;
+    symlink(
+        "../../../dotfiles/neighbour",
+        h.path.join("work/.agents/skills/outside"),
+    )?;
+    ensure!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(h.path.join("work"))
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+#[test]
+fn skills_are_shared_and_nobody_can_change_them() -> Result<()> {
+    let h = Home::new()?;
+    with_skills(&h)?;
+    let names = [
+        ("claude", ".claude/skills"),
+        ("codex", ".codex/skills"),
+        ("opencode", ".config/opencode/skills"),
+        ("gemini", ".gemini/skills"),
+    ];
+    for (name, own) in names {
+        h.tool(
+            name,
+            &format!(
+                r#"
+cat "$HOME/.agents/skills/shared/SKILL.md" "$HOME/{own}/linked/SKILL.md" .agents/skills/local/SKILL.md >/dev/null || echo "cannot read"
+ls "$HOME/.agents/skills" >/dev/null || echo "cannot list"
+exec 2>/dev/null
+for file in .ssh/id Documents/letter dotfiles/neighbour/SKILL.md .agents/skills/letters/letter .agents/skills/everything/Documents/letter; do
+    cat "$HOME/$file" >/dev/null && echo "read $file"
+done
+for dir in "$HOME/.agents/skills" "$HOME/.agent/skills" "$HOME/{own}" "$HOME/dotfiles/linked" .agents/skills .claude/skills; do
+    mkdir -p "$dir/new" && echo "wrote $dir"
+done
+echo x >> "$HOME/{own}/linked/SKILL.md" && echo "changed the target"
+rm "$HOME/{own}/linked" && echo "removed the link"
+ln "$HOME/.agents/skills/shared/SKILL.md" ./hard && echo "made a hard link"
+for dir in "$HOME/{own}" "$HOME/$(dirname {own})" .agents; do
+    mv "$dir" ./moved && echo "moved $dir"
+done
+echo x > "$HOME/$(dirname {own})/settings" && echo done
+"#
+            ),
+        )?;
+        let out = h.ah(&[name]).output()?;
+        let (stdout, stderr) = text(&out);
+        assert_eq!(stdout, "done", "{name}: {stderr}");
+        assert!(!stderr.contains("not permitted"), "{name}: {stderr}");
+    }
+    Ok(())
+}
+#[test]
+fn skills_are_listed_and_can_be_configured() -> Result<()> {
+    let h = Home::new()?;
+    with_skills(&h)?;
+    fs::create_dir_all(h.path.join("team/skills/extra"))?;
+    fs::write(h.path.join("team/skills/extra/SKILL.md"), "extra")?;
+    h.config("[skills]\nread = [\"~/team/skills\"]\n")?;
+    let out = h.ah(&["skills", "list", "--json"]).output()?;
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let rows = v["skills"].as_array().unwrap();
+    let find = |name: &str, folder: &str| {
+        rows.iter()
+            .find(|r| r["name"] == name && r["folder"].as_str().unwrap().ends_with(folder))
+            .unwrap_or_else(|| panic!("no {name} in {folder}: {v}"))
+    };
+    let shared = find("shared", ".agents/skills");
+    assert_eq!(
+        shared["agents"],
+        json!(["claude", "codex", "opencode", "gemini"])
+    );
+    assert_eq!(shared["state"], "ready");
+    assert_eq!(find("extra", "team/skills")["state"], "ready");
+    assert_eq!(
+        find("linked", ".gemini/skills")["agents"],
+        json!(["gemini"])
+    );
+    for (name, word) in [
+        ("keys", "credentials"),
+        ("everything", "home directory"),
+        ("letters", "not a skill"),
+    ] {
+        let row = find(name, ".agents/skills");
+        assert_eq!(row["state"], "refused", "{name}");
+        assert!(row["reason"].as_str().unwrap().contains(word), "{row}");
+    }
+    assert_eq!(find("gone", ".agents/skills")["state"], "broken");
+    assert!(
+        find("outside", "work/.agents/skills")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("leads out of it")
+    );
+    let out = h.ah(&["skills", "list"]).output()?;
+    assert!(text(&out).0.contains("keys -> ~/.ssh  refused:"));
+
+    // Without sharing, the skills stay protected.
+    h.config("[skills]\nenabled = false\n")?;
+    h.tool(
+        "claude",
+        "cat \"$HOME/.agents/skills/shared/SKILL.md\" 2>/dev/null; mkdir \"$HOME/.claude/skills/new\" 2>/dev/null; exit 0",
+    )?;
+    assert_eq!(text(&h.ah(&["claude"]).output()?).0, "");
+    assert!(!h.path.join(".claude/skills/new").exists());
+    h.config("")?;
+
+    // Working on a skill is a decision of the user.
+    h.tool("claude", "echo x >> SKILL.md && echo changed")?;
+    let dir = h.path.join(".agents/skills/shared");
+    let out = h.ah(&["claude"]).current_dir(&dir).output()?;
+    assert!(text(&out).1.contains("--no-sandbox"), "{out:?}");
+    let out = h
+        .ah(&["claude", "--no-sandbox"])
+        .current_dir(&dir)
+        .output()?;
+    assert_eq!(text(&out).0, "changed");
+    Ok(())
+}
+#[test]
+fn local_mcp_servers_get_a_hint() -> Result<()> {
+    let h = Home::new()?;
+    fs::create_dir(h.path.join(".railway"))?;
+    fs::write(
+        h.path.join(".claude.json"),
+        r#"{"mcpServers":{"railway":{"command":"railway","env":{"TOKEN":"dummy-secret"}},
+            "search":{"type":"http","url":"https://dummy.example.org"}}}"#,
+    )?;
+    h.tool("railway", "exit 0")?;
+    h.tool(
+        "claude",
+        "ls \"$HOME/.railway\" >/dev/null 2>&1 && echo open; exit 0",
+    )?;
+    let out = h.ah(&["claude"]).output()?;
+    let (stdout, stderr) = text(&out);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("the MCP server railway cannot read ~/.railway")
+            && stderr.contains("--allow-read ~/.railway")
+            && stderr.contains("harness_read = [\"~/.railway\"]"),
+        "{stderr}"
+    );
+    let out = h.ah(&["doctor", "--json"]).output()?;
+    let report = text(&out).0;
+    assert!(report.contains("mcp.claude.railway") && report.contains("mcp.claude.search"));
+    assert!(!format!("{report}{stderr}").contains("dummy"), "{report}");
+    // The advice works.
+    h.config("harness_read = [\"~/.railway\"]\n")?;
+    let (stdout, stderr) = text(&h.ah(&["claude"]).output()?);
+    assert_eq!(stdout, "open");
+    assert!(!stderr.contains("railway"), "{stderr}");
+    Ok(())
+}
+#[test]
+fn antigravity_stands_in_for_gemini() -> Result<()> {
+    let h = Home::new()?;
+    h.tool("agy", "echo \"agy $*\"; echo x > \"$HOME/.gemini/file\"")?;
+    fs::create_dir(h.path.join(".gemini"))?;
+    for name in ["gemini", "antigravity"] {
+        let (stdout, stderr) = text(&h.ah(&[name, "models"]).output()?);
+        assert_eq!(stdout, "agy --no-server models", "{stderr}");
+    }
+    h.tool("gemini", "echo \"gemini $*\"")?;
+    assert_eq!(text(&h.ah(&["gemini", "x"]).output()?).0, "gemini x");
+    let out = h.ah(&["antigravity", "x"]).output()?;
+    assert_eq!(text(&out).0, "agy --no-server x");
+    Ok(())
+}

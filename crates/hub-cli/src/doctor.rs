@@ -1,7 +1,7 @@
 //! Read-only diagnostics. Never call Config::load, Store::open, keychain helpers or vendor tools.
 use anyhow::{Result, ensure};
 use hub_adapters::discovery;
-use hub_schema::Config;
+use hub_schema::{Config, HarnessKind};
 use hub_store::rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
@@ -169,11 +169,16 @@ impl Report {
             );
         }
         for h in discovery::HARNESSES {
-            self.optional(
-                &format!("cli.{}", h.name()),
-                installed(h.name()),
-                "Install this harness if needed and check PATH.",
-            );
+            let agy = h == HarnessKind::GeminiCli && installed("agy");
+            if agy && !installed(h.name()) {
+                self.add("cli.gemini", "ok", "present as Antigravity (agy)", "");
+            } else {
+                self.optional(
+                    &format!("cli.{}", h.name()),
+                    installed(h.name()),
+                    "Install this harness if needed and check PATH.",
+                );
+            }
             let found = discovery::roots(cfg, h).iter().any(|p| {
                 p.symlink_metadata()
                     .is_ok_and(|m| m.is_file() || m.is_dir())
@@ -233,6 +238,75 @@ impl Report {
                     &conflicts.join(". "),
                     "Remove the setting to use the subscription, or choose an account with --profile.",
                 );
+            }
+        }
+    }
+    /// Names and counts only. Nothing of a skill or a server is started.
+    fn skills(&mut self, cfg: &Config, project: &Path) {
+        let Ok(v) = hub_capsule::skills::list(cfg, project) else {
+            self.add(
+                "skills",
+                "warning",
+                "Cannot look for skills",
+                "Check HOME and [skills] in config.toml.",
+            );
+            return;
+        };
+        let rows = v["skills"].as_array().map_or(&[][..], Vec::as_slice);
+        for h in discovery::HARNESSES {
+            let mine = rows.iter().filter(|r| {
+                r["agents"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!(h.name())))
+            });
+            let (ready, other): (Vec<_>, Vec<_>) = mine.partition(|r| r["state"] == "ready");
+            let name = format!("skills.{}", h.name());
+            let mut detail = format!("{} readable, none writable", ready.len());
+            if other.is_empty() {
+                self.add(&name, "ok", &detail, "");
+                continue;
+            }
+            let names: Vec<_> = other.iter().filter_map(|r| r["name"].as_str()).collect();
+            detail.push_str(&format!(", {} not open: {}", other.len(), names.join(", ")));
+            self.add(
+                &name,
+                "warning",
+                &detail,
+                "Run ah skills list to see the reasons.",
+            );
+        }
+    }
+    fn servers(&mut self, cfg: &Config, project: &Path) {
+        use hub_acp::servers::{Kind, advice, configured, short};
+        for h in discovery::HARNESSES {
+            for s in configured(cfg, h.name(), h, project) {
+                let name = format!("mcp.{}.{}", h.name(), s.name);
+                let own = cfg.presets.get(h.name()).and_then(|p| p.network.as_deref());
+                let network = cfg.harness_network.as_deref().or(own).unwrap_or("allow");
+                match (&s.kind, &s.closed) {
+                    (Kind::Remote, _) if network != "allow" => self.add(
+                        &name,
+                        "warning",
+                        &format!("Remote server, and the network of the agent is {network}"),
+                        "Use --net allow for this harness.",
+                    ),
+                    (Kind::Remote, _) => self.add(&name, "ok", "Remote server, network open", ""),
+                    (Kind::Program(_), _) if s.missing => self.add(
+                        &name,
+                        "warning",
+                        "The program is not installed",
+                        "Check the settings of the harness and PATH.",
+                    ),
+                    (Kind::Program(p), Some(dir)) => self.add(
+                        &name,
+                        "warning",
+                        &format!("{p} runs in the sandbox without access to {}", short(dir)),
+                        &format!("{}, if it needs its login.", advice(dir)),
+                    ),
+                    (Kind::Program(p), None) => {
+                        self.add(&name, "ok", &format!("{p} runs in the sandbox"), "")
+                    }
+                }
             }
         }
     }
@@ -402,6 +476,11 @@ pub fn run(as_json: bool) {
     let cfg = cfg.unwrap_or_default();
     report.tools(&cfg);
     report.accounts(&cfg);
+    if let Ok(inside) = env::current_dir() {
+        let project = hub_capsule::preset::project(&inside).unwrap_or_else(|_| inside.clone());
+        report.skills(&cfg, &inside);
+        report.servers(&cfg, &project);
+    }
     report.port(hub_ingest::otlp_address(cfg.otlp_port).into());
     report.runtime();
     if as_json {

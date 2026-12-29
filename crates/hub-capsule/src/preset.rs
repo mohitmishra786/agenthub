@@ -51,6 +51,8 @@ pub(crate) struct Access {
     pub deny: Vec<PathBuf>,
     /// Rules that memcage cannot express. They come last and decide.
     pub rules: String,
+    /// Skills that the agent must not change.
+    pub skills: Vec<PathBuf>,
 }
 
 pub(crate) fn home() -> Result<PathBuf> {
@@ -60,14 +62,14 @@ pub(crate) fn home() -> Result<PathBuf> {
     ))?)
 }
 /// Accepts `~/` in settings.
-fn expand(path: &str) -> Result<PathBuf> {
+pub(crate) fn expand(path: &str) -> Result<PathBuf> {
     Ok(match path.strip_prefix("~/") {
         Some(rest) => home()?.join(rest),
         None if path == "~" => home()?,
         None => path.into(),
     })
 }
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 /// A pattern that matches exactly this text.
@@ -166,7 +168,7 @@ pub(crate) fn program(cmd: &Command) -> Result<Vec<PathBuf>> {
     anyhow::bail!("too many links to `{}`", name.display())
 }
 
-fn folder(variable: &str, default: PathBuf) -> PathBuf {
+pub(crate) fn folder(variable: &str, default: PathBuf) -> PathBuf {
     env::var_os(variable)
         .filter(|v| !v.is_empty())
         .map_or(default, PathBuf::from)
@@ -220,7 +222,13 @@ pub fn keychain<'a>(cfg: &'a Config, launch: &Launch) -> &'a str {
     own.unwrap_or(if needed { "read" } else { "none" })
 }
 
-pub(crate) fn access(cfg: &Config, launch: &Launch, project: &Path) -> Result<Access> {
+/// `inside` is the folder of the project that the agent starts in.
+pub(crate) fn access(
+    cfg: &Config,
+    launch: &Launch,
+    project: &Path,
+    inside: &Path,
+) -> Result<Access> {
     let home = home()?;
     let mut a = Access::default();
     let at = |name: &str| home.join(name);
@@ -313,6 +321,26 @@ pub(crate) fn access(cfg: &Config, launch: &Launch, project: &Path) -> Result<Ac
             *path = resolve(path)?;
         }
     }
+    let skills = crate::skills::grants(cfg, kind(cfg, launch.harness), &home, project, inside)?;
+    let named = cfg.add_dirs.iter().map(|d| d.canonicalize());
+    let named: Vec<_> = named.collect::<std::io::Result<_>>()?;
+    let project_too = (!cfg.read_only).then(|| project.to_owned());
+    for dir in project_too.iter().chain(&named) {
+        ensure!(
+            !skills
+                .locked
+                .iter()
+                .any(|s| redirect_private(dir).starts_with(s)),
+            "{} is a folder of skills, which agents cannot change. Use --no-sandbox to work on skills",
+            dir.display()
+        );
+    }
+    // An exception of the user from what the preset allows wins here too.
+    let shared = skills.read.iter();
+    let shared = shared.filter(|p| !a.deny.iter().any(|d| p.starts_with(d)));
+    a.read.extend(shared.cloned().collect::<Vec<_>>());
+    a.rules.push_str(&skills.rules(&home));
+    a.skills = skills.locked;
 
     // Settings of administrators. Codex does not start without looking for them.
     let domain = match kind(cfg, launch.harness) {

@@ -2,6 +2,7 @@
 pub mod accounts;
 pub mod delegate;
 pub mod relay;
+pub mod servers;
 mod vendor;
 use agent_client_protocol::{
     schema::ProtocolVersion,
@@ -78,6 +79,16 @@ fn job(
         preset::keychain(cfg, &launch),
         &job.workdir,
     );
+    if let Some(kind) = h.kind
+        && purpose == Purpose::Direct
+        && !cfg.unconfined
+        && cfg.sandbox.is_none()
+    {
+        let project = preset::project(&job.workdir)?;
+        for text in servers::notes(cfg, &h.name, kind, &project) {
+            hub_schema::notice(&format!("note: {text}"));
+        }
+    }
     job.harness(cfg, &launch)?;
     if cfg.sandbox.is_none() {
         job.command.envs(start.env);
@@ -258,7 +269,7 @@ async fn native(cfg: &Config, h: &Harness, text: &str, watch: Watch) -> Result<S
             text,
             true,
         )?;
-        eprintln!("Clone capsule: {id}");
+        hub_schema::notice(&format!("Clone capsule: {id}"));
     }
     Ok(clean(&answer?))
 }
@@ -313,7 +324,7 @@ impl Shell {
                         if self.cfg.sandbox.is_none()
                             && !self.cfg.acp.contains_key(&self.harness.name) =>
                     {
-                        eprintln!("ACP unavailable ({e:#}), using native CLI")
+                        hub_schema::notice(&format!("ACP unavailable ({e:#}), using native CLI"))
                     }
                     Err(e) => return Err(e),
                 }

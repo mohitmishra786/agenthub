@@ -34,6 +34,13 @@ pub const BILLING: &[&str] = &[
     "GOOGLE_VERTEX_BASE_URL",
 ];
 
+/// The successor of Gemini CLI. It shares the folder, the login and the preset of
+/// that harness, and its program is `agy`.
+pub const ANTIGRAVITY: &str = "antigravity";
+fn builtin(name: &str) -> bool {
+    HarnessKind::parse(name).is_ok() || name == ANTIGRAVITY
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AuthMode {
     #[default]
@@ -150,9 +157,15 @@ impl Harness {
         if let Ok(kind) = HarnessKind::parse(name) {
             return Ok(kind.into());
         }
+        if name == ANTIGRAVITY {
+            return Ok(Self {
+                name: name.into(),
+                kind: Some(HarnessKind::GeminiCli),
+            });
+        }
         ensure!(
             cfg.harnesses.contains_key(name),
-            "unknown harness `{}`. Use claude, codex, opencode, gemini or a name from [harnesses] in config.toml",
+            "unknown harness `{}`. Use claude, codex, opencode, gemini, antigravity or a name from [harnesses] in config.toml",
             name.chars().take(40).collect::<String>()
         );
         Ok(Self {
@@ -233,8 +246,7 @@ impl Config {
                 at("max_budget_usd has to be positive")
             );
         }
-        let known =
-            |name: &str| HarnessKind::parse(name).is_ok() || self.harnesses.contains_key(name);
+        let known = |name: &str| builtin(name) || self.harnesses.contains_key(name);
         let account = |name: &str| name == "subscription" || self.auth.profiles.contains_key(name);
         for (harness, name) in &self.auth.default {
             ensure!(
@@ -245,7 +257,7 @@ impl Config {
         for (name, h) in &self.harnesses {
             let at = |what: &str| format!("harnesses.{name}: {what}");
             ensure!(
-                HarnessKind::parse(name).is_err()
+                !builtin(name)
                     && name.starts_with(|c: char| c.is_ascii_lowercase())
                     && name
                         .chars()

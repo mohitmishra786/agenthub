@@ -113,6 +113,23 @@ metrics_exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/metrics"
             content: serde_json::to_string_pretty(&gemini)?,
         },
         Snippet {
+            file: "antigravity-mcp.snippet.json",
+            target: "~/.gemini/config/mcp_config.json",
+            content: serde_json::to_string_pretty(&json!({"mcpServers":mcp}))?,
+        },
+        Snippet {
+            file: "agenthub-skills.snippet.toml",
+            target: "config.toml of agenthub, only for more folders than ~/.agents/skills",
+            content: r#"# Agents read these folders and never change them.
+[skills]
+enabled = true
+read = ["~/team/skills"]
+
+# Local MCP servers run inside the sandbox. Open the folder with their login:
+# harness_read = ["~/.railway"]"#
+                .into(),
+        },
+        Snippet {
             file: "opencode.snippet.json",
             target: "opencode.json",
             content: serde_json::to_string_pretty(&opencode)?,

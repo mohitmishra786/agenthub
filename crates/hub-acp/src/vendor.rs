@@ -22,11 +22,29 @@ pub(crate) struct Start {
     pub file: Option<(&'static str, String)>,
 }
 
+/// The program of Antigravity.
+const AGY: &str = "agy";
+/// The program behind `gemini`: Gemini CLI, or Antigravity if only that is there.
+fn gemini(h: &Harness) -> &'static str {
+    let installed = crate::accounts::installed;
+    if h.name == hub_schema::auth::ANTIGRAVITY || !installed("gemini") && installed(AGY) {
+        AGY
+    } else {
+        "gemini"
+    }
+}
+/// Whether a command line of Gemini starts Antigravity.
+fn is_agy(program: &str) -> bool {
+    Path::new(program).file_name() == Some(AGY.as_ref())
+}
+
 pub(crate) fn protocol(cfg: &Config, h: &Harness) -> Option<Vec<String>> {
     if let Some(args) = cfg.acp.get(&h.name) {
         return Some(args.clone());
     }
     let args: &[&str] = match h.kind? {
+        // Antigravity answers prompts itself.
+        HarnessKind::GeminiCli if gemini(h) != "gemini" => return None,
         HarnessKind::GeminiCli => &["gemini", "--acp"],
         HarnessKind::OpenCode => &["opencode", "acp"],
         _ => return None,
@@ -36,6 +54,7 @@ pub(crate) fn protocol(cfg: &Config, h: &Harness) -> Option<Vec<String>> {
 /// The program of a harness, without options.
 pub(crate) fn program(cfg: &Config, h: &Harness) -> Result<Vec<String>> {
     match h.kind {
+        Some(HarnessKind::GeminiCli) => Ok(vec![gemini(h).into()]),
         Some(kind) => Ok(vec![kind.name().into()]),
         None => Ok(cfg
             .harnesses
@@ -70,6 +89,18 @@ pub(crate) fn prompt(cfg: &Config, h: &Harness) -> Result<Vec<String>> {
         ],
         Some(HarnessKind::ClaudeCode) => &["-p", "--output-format", "json"],
         Some(HarnessKind::Codex) => &["exec", "--json", "--skip-git-repo-check"],
+        Some(HarnessKind::GeminiCli) if is_agy(&args[0]) => {
+            if cfg.unattended && confined {
+                &[
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "json",
+                    "-p",
+                ]
+            } else {
+                &["--output-format", "json", "-p"]
+            }
+        }
         Some(HarnessKind::GeminiCli) if cfg.unattended && confined => {
             &["--output-format", "json", "--approval-mode", "yolo", "-p"]
         }
@@ -104,9 +135,11 @@ pub(crate) fn start(
 ) -> Result<Start> {
     let mut start = Start::default();
     let confined = !cfg.unconfined && cfg.sandbox.is_none();
-    let known = h
-        .kind
-        .filter(|k| Path::new(&args[0]).file_name() == Some(k.name().as_ref()));
+    let agy = is_agy(&args[0]);
+    let known = h.kind.filter(|k| {
+        Path::new(&args[0]).file_name() == Some(k.name().as_ref())
+            || agy && *k == HarnessKind::GeminiCli
+    });
     if let Some(limit) = account.max_budget_usd {
         let enforced = known == Some(HarnessKind::ClaudeCode)
             && (purpose == Purpose::Prompt || purpose == Purpose::Direct && prints(&args));
@@ -119,7 +152,9 @@ pub(crate) fn start(
                 "only Claude Code can enforce --max-budget-usd"
             };
             ensure!(cfg.choice.max_budget_usd.is_none(), "{why}");
-            eprintln!("warning: the spend cap of the profile has no effect, because {why}");
+            hub_schema::notice(&format!(
+                "warning: the spend cap of the profile has no effect, because {why}"
+            ));
         }
     }
     let api = account.mode == AuthMode::Api;
@@ -215,6 +250,15 @@ pub(crate) fn start(
                 start
                     .env
                     .push(("OPENCODE_CONFIG_CONTENT".into(), settings.to_string()));
+            }
+        }
+        Some(HarnessKind::GeminiCli) if agy => {
+            if confined {
+                // The shared server runs commands outside of the sandbox.
+                options.push("--no-server".into());
+            }
+            for dir in &cfg.add_dirs {
+                options.push(format!("--add-dir={}", dir.display()));
             }
         }
         Some(HarnessKind::GeminiCli) => {

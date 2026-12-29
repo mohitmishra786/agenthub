@@ -352,7 +352,7 @@ fn init_valid_vendor_settings() -> Result<()> {
     let dir = home.path().canonicalize()?.join("snippets");
     let out = write(&home, &dir)?;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(fs::read_dir(&dir)?.count(), 7);
+    assert_eq!(fs::read_dir(&dir)?.count(), 9);
     for entry in fs::read_dir(&dir)? {
         assert_eq!(entry?.metadata()?.permissions().mode() & 0o777, 0o600);
     }
@@ -406,6 +406,15 @@ fn init_valid_vendor_settings() -> Result<()> {
         config["otel"]["exporter"]["otlp-http"]["endpoint"].as_str(),
         Some("http://127.0.0.1:4318/v1/logs")
     );
+    assert_eq!(
+        read("antigravity-mcp.snippet.json")?["mcpServers"]["agenthub"],
+        read("gemini-settings.snippet.json")?["mcpServers"]["agenthub"]
+    );
+    let skills: hub_schema::Config = toml::from_str(&fs::read_to_string(
+        dir.join("agenthub-skills.snippet.toml"),
+    )?)?;
+    assert!(skills.skills.enabled);
+    assert_eq!(skills.skills.read, ["~/team/skills"]);
     assert!(!home.path().join("state").exists());
     Ok(())
 }

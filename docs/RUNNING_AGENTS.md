@@ -13,7 +13,8 @@ inside a sandbox, and passes its exit status on.
 ah claude                            # interactive
 ah codex exec "Explain src/main.rs"  # everything after the name goes to the agent
 ah opencode --add-dir ../shared
-ah gemini --net deny
+ah gemini --net deny                 # Antigravity, if only `agy` is installed
+ah antigravity
 ah claude --capsule 4a80571c0811     # continue from a handoff capsule
 ah                                   # shell with /switch between agents
 ```
@@ -96,6 +97,49 @@ one. `ah` warns when the login is old. Then run `claude` once without `ah`, or s
 
 macOS does not allow a sandbox inside a sandbox, so `ah` cannot run inside an agent
 that has a sandbox of its own, and the agents' own sandboxes are off under `ah`.
+
+## Skills
+
+Agents read Agent Skills and cannot change them, because a changed skill would act
+in every later session. This covers `~/.agents/skills` and `~/.agent/skills` for all
+agents, the same folders in the project, and the folders of each harness:
+
+| Agent | Own folders |
+| --- | --- |
+| `claude` | `~/.claude/skills`, `.claude/skills` |
+| `codex` | `~/.codex/skills`, `.codex/skills` |
+| `opencode` | `skill` and `skills` in `~/.config/opencode` and `.opencode` |
+| `gemini`, `antigravity` | `skills`, `config/skills`, `antigravity/skills` and `antigravity-cli/skills` in `~/.gemini`, and `.gemini/skills` |
+
+A link to a skill opens that skill and nothing next to it. A link stays closed when
+it leads to your home directory, to credentials or to something that is not a skill,
+and when it belongs to the project and leads out of it. `ah skills list` shows every
+skill, its agents and the reason for each closed link.
+
+```toml
+[skills]
+enabled = true                  # false hides shared and linked skills
+read = ["~/team/skills"]        # more folders for all agents
+```
+
+Skills are also protected in the project, so an agent cannot switch to a branch with
+other skills in `.claude/skills`. To install or edit skills, or to let Codex update
+the ones that it brings along, start the agent without `ah` or with `--no-sandbox`.
+
+## MCP servers
+
+Remote servers work while the network is open. Local servers run inside the sandbox
+of their agent, so their own folders are closed. `ah` says so when an agent starts,
+and `ah doctor` lists all servers by name. A server that asks for a login, or reports
+`Operation not permitted`, usually needs its folder:
+
+```sh
+ah claude --allow-read ~/.railway
+```
+
+```toml
+harness_read = ["~/.railway"]   # for good and for all agents
+```
 
 ## Memory, search and tools inside an agent
 

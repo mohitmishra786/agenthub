@@ -1,6 +1,7 @@
 //! Finds out what a sandbox refused, to explain why an agent failed. The rules of
 //! every agent carry its lease ID, which the kernel repeats in the system log.
 use std::{
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -12,7 +13,7 @@ const LIMIT: Duration = Duration::from_secs(6);
 /// Folders whose protection no setting can lift.
 const SECRETS: &[&str] = &["/.ssh", "/.aws", "/.gnupg", "/Library/Keychains"];
 
-pub(crate) fn explain(id: &str, seconds: u64) -> Vec<String> {
+pub(crate) fn explain(id: &str, seconds: u64, skills: &[PathBuf]) -> Vec<String> {
     if !cfg!(target_os = "macos") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return vec![];
     }
@@ -42,11 +43,11 @@ pub(crate) fn explain(id: &str, seconds: u64) -> Vec<String> {
     let text = rx.recv_timeout(LIMIT).unwrap_or_default();
     let _ = child.kill();
     let _ = child.wait();
-    summarize(&text)
+    summarize(&text, skills)
 }
 /// The most telling denials as advice. Most programs also try things that they do
 /// not need, so services and attributes are left out.
-fn summarize(log: &str) -> Vec<String> {
+fn summarize(log: &str, skills: &[PathBuf]) -> Vec<String> {
     let mut found: Vec<(u8, String)> = vec![];
     for line in log.lines() {
         let Some((process, rest)) = line
@@ -103,6 +104,15 @@ fn summarize(log: &str) -> Vec<String> {
                 0,
                 format!("the sandbox denied starting {target}. Allow its folder with --allow-read"),
             )
+        } else if operation.starts_with("file-write")
+            && skills.iter().any(|dir| Path::new(target).starts_with(dir))
+        {
+            (
+                1,
+                format!(
+                    "the sandbox denied {process} writing {target}. Agents cannot change skills. Do it without ah, or with --no-sandbox"
+                ),
+            )
         } else if operation.starts_with("file-write") {
             (
                 2,
@@ -114,7 +124,7 @@ fn summarize(log: &str) -> Vec<String> {
             (
                 2,
                 format!(
-                    "the sandbox denied {process} reading {target}. Allow it with --allow-read"
+                    "the sandbox denied {process} reading {target}. Allow it with --allow-read, or with harness_read in config.toml"
                 ),
             )
         } else {
@@ -144,11 +154,11 @@ id
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: curl(12) deny(1) network-outbound *:443
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: security(12) deny(1) file-read-data /private/var/db/mds/messages/501/se_SecurityMessages
 ";
-        let advice = summarize(log);
+        let advice = summarize(log, &[]);
         assert_eq!(advice.len(), 3, "{advice:?}");
         assert!(advice[0].contains("curl") && advice[0].contains("--net allow"));
         assert!(advice[1].contains("/Users/me/My notes/a") && advice[1].contains("--allow-read"));
         assert!(advice[2].contains(".ssh/id") && advice[2].contains("always protected"));
-        assert!(summarize("").is_empty());
+        assert!(summarize("", &[]).is_empty());
     }
 }

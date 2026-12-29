@@ -187,7 +187,7 @@ impl Job {
         if cfg.clone_workspace {
             let copy = scratch.path().join("workspace");
             if clone_workspace(&root, &copy)? == CloneMethod::Copied {
-                eprintln!("APFS CoW unavailable. Copied workspace into private scratch.");
+                hub_schema::notice("APFS CoW unavailable. Copied workspace into private scratch.");
             }
             self.workdir = copy.join(folder.strip_prefix(&root).unwrap_or(Path::new("")));
             self.project = copy;
@@ -221,7 +221,12 @@ impl Job {
         } else {
             let mut spec = spec(self, SandboxTier::NativeSeatbelt)?;
             let access = if cfg!(target_os = "macos") {
-                preset::access(cfg, launch, &resolve(&self.project)?)?
+                preset::access(
+                    cfg,
+                    launch,
+                    &resolve(&self.project)?,
+                    &resolve(&self.workdir)?,
+                )?
             } else {
                 Default::default()
             };
@@ -252,7 +257,9 @@ impl Job {
                 }
             }
             if cfg!(target_os = "macos") {
-                self.policy = tagged(&compile_with(&spec, &opts)?, &self.id) + &access.rules;
+                let policy = compile_with(&spec, &opts)? + &access.rules;
+                self.policy = tagged(&policy, &self.id);
+                self.skills = access.skills;
             }
         }
         self.resources.caches = Some(caches);

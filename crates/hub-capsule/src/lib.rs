@@ -3,6 +3,7 @@ mod denials;
 pub mod isolation;
 pub mod lease;
 pub mod preset;
+pub mod skills;
 mod watch;
 use anyhow::{Result, ensure};
 use hub_redact::scrub;

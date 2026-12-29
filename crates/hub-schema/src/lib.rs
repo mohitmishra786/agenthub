@@ -73,6 +73,23 @@ impl HarnessKind {
         }
     }
 }
+type Sink = Box<dyn Fn(&str) + Send + Sync>;
+static NOTICES: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
+/// Sends all later notices to `sink`, for a program that draws the whole terminal.
+pub fn redirect_notices(sink: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = NOTICES.set(Box::new(sink));
+}
+/// Whether the error output is free for text of any kind.
+pub fn plain_terminal() -> bool {
+    NOTICES.get().is_none()
+}
+/// Tells the user something that does not stop the work.
+pub fn notice(text: &str) {
+    match NOTICES.get() {
+        Some(sink) => sink(text),
+        None => eprintln!("{text}"),
+    }
+}
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -161,6 +178,24 @@ impl Logs {
     }
 }
 
+/// Folders of Agent Skills. Agents read them and never change them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Skills {
+    /// Whether agents see the skills that they share and those behind links.
+    pub enabled: bool,
+    /// More folders with skills, for all agents.
+    pub read: Vec<String>,
+}
+impl Default for Skills {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            read: vec![],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -209,6 +244,7 @@ pub struct Config {
     pub auth: auth::Auth,
     pub harnesses: BTreeMap<String, auth::CustomHarness>,
     pub presets: BTreeMap<String, auth::Preset>,
+    pub skills: Skills,
     /// Agents that may run at the same time.
     pub max_agents: u32,
     /// How deep delegated agents may delegate again.
@@ -263,6 +299,7 @@ impl Default for Config {
             auth: auth::Auth::default(),
             harnesses: BTreeMap::new(),
             presets: BTreeMap::new(),
+            skills: Skills::default(),
             max_agents: 3,
             max_delegate_depth: 1,
             logs: Logs::default(),

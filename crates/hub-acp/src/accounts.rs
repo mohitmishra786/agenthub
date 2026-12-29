@@ -1,5 +1,6 @@
 //! Explains which account a harness will use. Reads only names, modes and dates.
 //! Values of keys and tokens never leave the functions here.
+use crate::vendor;
 use hub_schema::{AuthMode, Choice, Config, Harness, HarnessKind, auth::BILLING};
 use serde_json::Value;
 use std::{
@@ -18,15 +19,15 @@ const KINDS: [HarnessKind; 4] = [
 /// Claude Code renews its login about every eight hours.
 const LOGIN_AGE: Duration = Duration::from_secs(7 * 3600);
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
-fn folder(variable: &str, default: &str) -> PathBuf {
+pub(crate) fn folder(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable)
         .filter(|v| !v.is_empty())
         .map_or_else(|| home().join(default), PathBuf::from)
 }
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let meta = path.metadata().ok()?;
     (meta.is_file() && meta.len() < 4 << 20).then(|| fs::read_to_string(path).ok())?
 }
@@ -182,16 +183,19 @@ pub(crate) fn warn(cfg: &Config, h: &Harness, mode: AuthMode, keychain: &str, pr
         return;
     };
     for text in conflicts(kind, project) {
-        eprintln!("warning: {} may not use your subscription: {text}", h.name);
+        hub_schema::notice(&format!(
+            "warning: {} may not use your subscription: {text}",
+            h.name
+        ));
     }
     if kind == HarnessKind::ClaudeCode
         && !cfg.unconfined
         && keychain == "read"
         && login_age().is_some_and(|age| age > LOGIN_AGE)
     {
-        eprintln!(
+        hub_schema::notice(
             "warning: Claude Code will soon renew its login, which the sandbox does not let it save. \
-             Run `claude` once without ah first, or set keychain = \"write\" in [presets.claude]"
+             Run `claude` once without ah first, or set keychain = \"write\" in [presets.claude]",
         );
     }
 }
@@ -241,19 +245,16 @@ pub fn status(cfg: &Config, project: &Path, probe: bool) -> Value {
     let names = KINDS
         .iter()
         .map(|k| k.name().to_owned())
+        .chain([hub_schema::auth::ANTIGRAVITY.to_owned()])
         .chain(cfg.harnesses.keys().cloned());
     for name in names {
         let Ok(h) = Harness::resolve(cfg, &name) else {
             continue;
         };
         let account = cfg.account(&h, &Choice::default());
-        let present = match h.kind {
-            Some(kind) => installed(kind.name()),
-            None => cfg.harnesses[&name]
-                .command
-                .first()
-                .is_some_and(|c| installed(c)),
-        };
+        let program = vendor::program(cfg, &h).unwrap_or_default();
+        let program = program.into_iter().next().unwrap_or_default();
+        let present = installed(&program);
         let mode = match &account {
             Ok(account) => account.mode,
             // Only an API account can be incomplete.
@@ -262,6 +263,7 @@ pub fn status(cfg: &Config, project: &Path, probe: bool) -> Value {
         rows.push(serde_json::json!({
             "harness": name,
             "installed": present,
+            "program": program,
             "auth_mode": mode.name(),
             "profile": account.as_ref().ok().and_then(|a| a.profile.clone())
                 .or_else(|| cfg.auth.default.get(&name).cloned()),

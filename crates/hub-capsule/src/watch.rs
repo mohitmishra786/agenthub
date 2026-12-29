@@ -174,7 +174,7 @@ impl WatchdogCallback for Watch {
             LeaseEnd::IdleTtl if self.state().capsule.is_some() => Some(explain(end)),
             _ => {
                 if self.save(true).is_err() {
-                    eprintln!("watchdog capsule persistence failed");
+                    hub_schema::notice("watchdog capsule persistence failed");
                 }
                 Some(explain(end))
             }

@@ -101,7 +101,9 @@ fn handoff(cfg: &Config, h: &Harness, id: &str, args: &mut Vec<String>) -> Resul
         Some(HarnessKind::ClaudeCode | HarnessKind::Codex) => args.push(text),
         Some(HarnessKind::GeminiCli) => args.extend(["-i".into(), text]),
         Some(HarnessKind::OpenCode) => args.push(format!("--prompt={text}")),
-        None => anyhow::bail!("--capsule works with claude, codex, opencode and gemini"),
+        None => {
+            anyhow::bail!("--capsule works with claude, codex, opencode, gemini and antigravity")
+        }
     }
     Ok(())
 }

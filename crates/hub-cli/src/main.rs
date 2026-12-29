@@ -4,6 +4,7 @@ mod doctor;
 mod gc;
 mod init;
 mod launch;
+mod skills;
 mod telemetry;
 
 #[path = "../../../benches/suite.rs"]
@@ -86,6 +87,11 @@ enum Command {
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
+    },
+    /// Show the skills that the agents see.
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
     },
     /// Run the local telemetry receiver and log tailer.
     Daemon {
@@ -183,6 +189,15 @@ enum Command {
 enum AuthCommand {
     /// Report the login and account of every agent, without keys or identities.
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum SkillsCommand {
+    /// List all skills with their folders, links and agents.
+    List {
         #[arg(long)]
         json: bool,
     },
@@ -537,6 +552,9 @@ fn main() -> anyhow::Result<ExitCode> {
         Some(Command::Auth {
             command: AuthCommand::Status { json },
         }) => launch::status(&Config::load()?, json)?,
+        Some(Command::Skills {
+            command: SkillsCommand::List { json },
+        }) => skills::list(&Config::load()?, json)?,
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(configured()?))?,
         None => {
             let (cfg, capsule) = (configured()?, cli.capsule);

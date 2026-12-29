@@ -61,10 +61,10 @@ pub fn recover(home: &Path) -> Result<()> {
     let mut store = registry()?;
     let report = reaper::sweep_orphans(&mut store, DEFAULT_GRACE, false)?;
     if !report.unverified.is_empty() {
-        eprintln!(
+        hub_schema::notice(&format!(
             "unverified process groups left untouched: {}",
             report.unverified.len()
-        );
+        ));
     }
     reconcile(home, &store)
 }
@@ -137,6 +137,8 @@ pub struct Job {
     pub label: String,
     pub watch: Option<Watch>,
     pub(crate) resources: crate::isolation::Resources,
+    /// Skills that the policy protects.
+    pub(crate) skills: Vec<std::path::PathBuf>,
     pub workdir: std::path::PathBuf,
     /// Folder that the command may change, around `workdir`.
     pub project: std::path::PathBuf,
@@ -153,6 +155,7 @@ impl Job {
             label: label.into(),
             watch: None,
             resources: Default::default(),
+            skills: vec![],
             workdir: std::env::current_dir()?,
             project: std::env::current_dir()?,
             run: Run::default(),
@@ -223,6 +226,7 @@ impl Job {
             created_at: now() as u64,
         })?;
         let watch = self.watch;
+        let skills = self.skills;
         let confined = !self.policy.is_empty() && watch.is_some();
         let program = self.command.get_program().to_string_lossy().into_owned();
         let started = Instant::now();
@@ -266,7 +270,7 @@ impl Job {
                     if running.get(&key).is_ok_and(|v| v.is_none())
                         && let Err(e) = forget(&home, &key)
                     {
-                        eprintln!("lease metadata cleanup failed: {e}");
+                        hub_schema::notice(&format!("lease metadata cleanup failed: {e}"));
                     }
                     let failure = launch.join().ok().and_then(Result::err);
                     let peak = outcome.as_ref().ok().map(|o| o.peak_footprint_bytes >> 20);
@@ -284,7 +288,7 @@ impl Job {
                         )
                     });
                     if let Err(e) = saved {
-                        eprintln!("the end of the run was not recorded: {e}");
+                        hub_schema::notice(&format!("the end of the run was not recorded: {e}"));
                     }
                     if let Ok(ended) = &mut ended
                         && ended.end == LeaseEnd::Exited
@@ -296,7 +300,8 @@ impl Job {
                             .unwrap_or_default();
                         // Interrupted agents have no other cause.
                         if confined && !matches!(ended.status.code(), Some(130 | 143) | None) {
-                            ended.hints = denials::explain(&key, started.elapsed().as_secs() + 2);
+                            ended.hints =
+                                denials::explain(&key, started.elapsed().as_secs() + 2, &skills);
                         }
                     }
                     let _ = tx.send(ended);
@@ -386,7 +391,9 @@ fn tail(mut pipe: std::process::ChildStderr) -> mpsc::Receiver<String> {
         use std::io::{Read, Write};
         let (mut buffer, mut last) = ([0; 4096], Vec::new());
         while let Ok(n @ 1..) = pipe.read(&mut buffer) {
-            let _ = std::io::stderr().write_all(&buffer[..n]);
+            if hub_schema::plain_terminal() {
+                let _ = std::io::stderr().write_all(&buffer[..n]);
+            }
             last.extend_from_slice(&buffer[..n]);
             let excess = last.len().saturating_sub(KEEP);
             last.drain(..excess);
@@ -427,7 +434,7 @@ fn finish(
 ) -> Result<Ended> {
     let outcome = outcome.with_context(|| format!("{label} could not be supervised"))?;
     if let Some(err) = outcome.storage_error {
-        eprintln!("lease storage error: {err}");
+        hub_schema::notice(&format!("lease storage error: {err}"));
     }
     let status = outcome.status;
     let end = match outcome.reason {
@@ -491,10 +498,10 @@ pub(crate) fn warn_about_memory(cfg: &Config) {
         } else {
             "high"
         };
-        eprintln!(
+        hub_schema::notice(&format!(
             "warning: the memory pressure of this Mac is {level}. The agent may use up to {} MB and is ended if the pressure becomes critical",
             cfg.harness_mb
-        );
+        ));
     }
 }
 fn forget(home: &Path, id: &str) -> Result<()> {
@@ -606,6 +613,10 @@ fn supervise(
             on_critical_pressure: CriticalPressureAction::Kill,
             ..Default::default()
         },
+        // Measuring four times a second takes half a percent of a core for each
+        // quiet agent, and ten times takes more than one.
+        sample_interval: Duration::from_millis(250),
+        refresh_interval: Duration::from_secs(1),
         ..Default::default()
     };
     let callback = Arc::new(Counter { notices, watch });
