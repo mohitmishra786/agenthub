@@ -31,7 +31,9 @@ ah auth status
 ah claude
 ```
 
-[Running agents](docs/RUNNING_AGENTS.md) describes accounts, sandbox and telemetry.
+`ah` alone opens a [workspace](docs/WORKSPACE.md) with several agents side by side.
+[Running agents](docs/RUNNING_AGENTS.md) describes accounts, sandbox, skills, MCP servers
+and telemetry.
 
 ## Build and inspect
 
@@ -55,13 +57,14 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 
 | Command | Behaviour |
 | --- | --- |
+| `ah` | Open the workspace: `/claude`, `/codex` and others in panes, with handoff between them. |
 | `ah claude` | Run an agent: `claude`, `codex`, `opencode`, `gemini`, `antigravity` or one from `[harnesses]`. |
 | `ah auth status` | Show the account of each agent without keys. |
 | `ah skills list` | List the skills that each agent sees, and links that stay closed. |
 | `ah telemetry` | Summarize tools, tokens, caches, memory, hooks and delegations. |
 | `ah trace rebuild` | Fill the index of changed files from the logs of all agents. |
 | `ah capsule list` | List handoff capsules. `ah capsule delete ID` deletes one. |
-| `hub` | Interactive shell. Use `/switch gemini` or `/quit` in a Git worktree. |
+| `ah shell` | Line shell. Use `/switch gemini` or `/quit` in a Git worktree. |
 | `hub doctor [--json]` | Inspect permissions, SQLite, OTLP, tools, logs, search credentials and runtime capabilities without changing state. |
 | `hub init [--dry-run]` | Preview MCP, hook and OTLP snippets for all four harnesses. |
 | `hub init --write ./snippets` | Create the vendor snippets and an optional LaunchAgent plist in a review directory. |
@@ -197,7 +200,7 @@ claude = ["claude", "-p", "--output-format", "json"]
 Shell commands use argument arrays. Native protocols receive the prompt as
 a final argument, which can appear in local process listings. Gemini and
 OpenCode try ACP first. ACP permission requests default to cancellation.
-An MCP child of the interactive shell queues delegation until the end of the
+An MCP child of the line shell queues delegation until the end of the
 current turn. The shell saves the parent capsule before retiring its lease,
 runs the child, then resumes the parent with a scrubbed summary. Under `ah claude`
 and in a standalone server, the child runs next to its caller.
@@ -257,7 +260,8 @@ including `blobs/dicts`, when backing up or restoring.
 
 ### Storage and upgrades
 
-Version 0.3.0 upgrades the archive to schema 9 on first open. **The upgrade
+Version 0.4.0 uses the archive of 0.3.0 unchanged. Version 0.3.0 upgraded older
+archives to schema 9 on first open. **The upgrade
 is one-way: older versions cannot open the archive afterwards.** Before
 upgrading, stop the daemon and all `hub` sessions, copy the whole state
 directory and check that the copy opens. The upgrade runs in one transaction,
@@ -295,7 +299,7 @@ holds the archive maintenance lock through retention and vacuum.
 
 ## Workspace map
 
-The 11 libraries and one binary share a [workspace manifest](Cargo.toml).
+The 12 libraries and one binary share a [workspace manifest](Cargo.toml).
 The six runtime libraries come from the
 [`memcage` v0.1.1 tag](https://github.com/mohitmishra786/memcage/tree/v0.1.1).
 Cargo.lock pins the revision. The dependency runs one way. Isolation, process
@@ -311,6 +315,7 @@ leases and memory pressure supervision belong to memcage.
 | [hub-trace](crates/hub-trace) | Code anchors over colocated jj/Git and deterministic session cards |
 | [hub-capsule](crates/hub-capsule) | Handoff snapshots, hibernation, leases, isolation and watchdog callbacks |
 | [hub-acp](crates/hub-acp) | ACP multiplexer and wrapped PTY access |
+| [hub-tui](crates/hub-tui) | Terminal workspace: panes, input, layout and drawing |
 | [hub-web](crates/hub-web) | Search, Rust fetch, Moli DOM, Moli layout and ephemeral Chrome |
 | [hub-mcp](crates/hub-mcp) | Stdio memory and handoff tools plus five web/UI tools |
 | [hub-hook](crates/hub-hook) | SessionStart table of contents and lifecycle hooks |

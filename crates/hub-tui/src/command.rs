@@ -295,8 +295,8 @@ pub fn help(prefix: &str, agents: &[(String, bool)]) -> String {
     out.push_str(
         "\nOptions of ah, such as --auth api, --profile NAME, --clone and --no-sandbox, can\n\
          follow an agent. Everything else goes to the agent itself.\n\n\
-         To select text with the mouse, hold Fn in Terminal, Option in iTerm2 and Shift in\n\
-         most others.\n",
+         To select text with the mouse, hold Option in iTerm2 and Shift in most other\n\
+         terminals. In Terminal, press Cmd+R to turn mouse reporting off and on.\n",
     );
     out
 }

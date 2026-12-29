@@ -10,6 +10,15 @@ use std::{
 
 /// The log can be slow, and an explanation is not worth a long wait.
 const LIMIT: Duration = Duration::from_secs(6);
+/// Profiles of browsers. Agents look for extensions there, and nobody should allow it.
+const BROWSERS: &[&str] = &[
+    "/Library/Application Support/Google/Chrome",
+    "/Library/Application Support/Chromium",
+    "/Library/Application Support/BraveSoftware",
+    "/Library/Application Support/Microsoft Edge",
+    "/Library/Application Support/Arc",
+    "/Library/Application Support/Vivaldi",
+];
 /// Folders whose protection no setting can lift.
 const SECRETS: &[&str] = &["/.ssh", "/.aws", "/.gnupg", "/Library/Keychains"];
 
@@ -95,6 +104,8 @@ fn summarize(log: &str, skills: &[PathBuf]) -> Vec<String> {
             )
         } else if operation.starts_with("file-read-metadata")
             || target.ends_with("/.CFUserTextEncoding")
+            || target == "/dev"
+            || BROWSERS.iter().any(|b| target.contains(b))
             // Every use of the Keychain tries this and works without it.
             || target.starts_with("/private/var/db/mds/")
         {
@@ -153,9 +164,12 @@ id
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: cat(12) deny(1) file-read-data /Users/me/.ssh/id
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: curl(12) deny(1) network-outbound *:443
 2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: security(12) deny(1) file-read-data /private/var/db/mds/messages/501/se_SecurityMessages
+2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: 2.1.355(12) deny(1) file-read-data /dev
+2026-12-29 15:33:27 E  kernel[0:1] (Sandbox) Sandbox: 2.1.355(12) deny(1) file-read-data /Users/me/Library/Application Support/Google/Chrome
 ";
         let advice = summarize(log, &[]);
         assert_eq!(advice.len(), 3, "{advice:?}");
+        assert!(!format!("{advice:?}").contains("2.1.355"));
         assert!(advice[0].contains("curl") && advice[0].contains("--net allow"));
         assert!(advice[1].contains("/Users/me/My notes/a") && advice[1].contains("--allow-read"));
         assert!(advice[2].contains(".ssh/id") && advice[2].contains("always protected"));

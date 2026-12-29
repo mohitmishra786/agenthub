@@ -16,7 +16,7 @@ ah opencode --add-dir ../shared
 ah gemini --net deny                 # Antigravity, if only `agy` is installed
 ah antigravity
 ah claude --capsule 4a80571c0811     # continue from a handoff capsule
-ah                                   # shell with /switch between agents
+ah                                   # workspace with several agents, see WORKSPACE.md
 ```
 
 These options belong to `ah` before or after the name of the agent. Everything

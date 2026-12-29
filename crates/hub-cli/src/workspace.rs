@@ -47,8 +47,13 @@ impl Host for Workspace {
     fn agents(&self) -> Vec<(String, bool)> {
         self.agents.clone()
     }
-    fn launch(&self, words: Vec<String>, capsule: Option<&str>) -> Result<Launch> {
+    fn launch(&self, mut words: Vec<String>, capsule: Option<&str>) -> Result<Launch> {
         let mut all = vec![self.name.to_owned()];
+        // Unlike in a shell, there is no place before the name of the agent.
+        let end = words.iter().position(|w| w == "--").unwrap_or(words.len());
+        if let Some(n) = words[..end].iter().position(|w| w == "--clone") {
+            all.push(words.remove(n));
+        }
         all.extend(words);
         let (own, agent) = launch::split(all)?;
         let agent = agent.context("name an agent first")?;

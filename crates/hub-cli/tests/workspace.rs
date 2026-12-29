@@ -14,7 +14,7 @@ use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
-use rustix::termios::{Termios, Winsize, tcgetattr, tcsetwinsize};
+use rustix::termios::{LocalModes, Termios, Winsize, tcgetattr, tcsetwinsize};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -175,7 +175,12 @@ impl Terminal {
         self.see("ah ended with ");
         assert!(self.text().contains("ah ended with 0"), "{}", self.text());
         let after = tcgetattr(&self.inside).unwrap();
-        assert_eq!(after.local_modes, self.before.local_modes);
+        // The kernel sets this one itself whenever a terminal leaves the raw mode.
+        let pending = LocalModes::PENDIN;
+        assert_eq!(
+            after.local_modes - pending,
+            self.before.local_modes - pending
+        );
         assert_eq!(after.input_modes, self.before.input_modes);
         assert_eq!(after.output_modes, self.before.output_modes);
         assert!(self.mode(TermMode::SHOW_CURSOR));
@@ -372,6 +377,7 @@ fn signals_give_the_terminal_back() -> Result<()> {
         let h = home()?;
         // An agent that wants to stay, with a child in the background.
         h.tool("claude", "trap '' TERM HUP INT\nsleep 300 &\nprintf '\\033[?1h\\033[?1049h\\033[?1002h'\necho ready\nwhile true; do sleep 1; done")?;
+        h.tool("codex", "kill -STOP $$\necho awake again\nexec sleep 300")?;
         let mut t = Terminal::new(h.ah(&[]))?;
         t.see("Choose an agent below");
         t.press("claude\r");
@@ -379,6 +385,9 @@ fn signals_give_the_terminal_back() -> Result<()> {
         t.wait("mode of the agent", |t| t.mode(TermMode::APP_CURSOR));
         // The one of Ctrl+\ must not end the workspace.
         t.signal(Signal::SIGQUIT);
+        // Nothing else could wake an agent that suspends itself.
+        t.command("codex");
+        t.see("awake again");
         t.press("\x1c?");
         t.see("Press Ctrl+\\ and then");
         t.signal(signal);
@@ -403,6 +412,11 @@ fn a_failure_stays_readable() -> Result<()> {
     t.command("nonsense");
     t.see("there is no command /nonsense");
     t.press("\x1b");
+    t.command("codex --clone --model y");
+    t.see("codex on agenthub starts with");
+    t.see("[y]");
+    t.command("kill");
+    t.wait("closed", |t| !t.text().contains("codex on agenthub"));
     t.command("claude --auth nothing");
     t.see("invalid value 'nothing'");
     t.press("\x1b");
@@ -448,6 +462,30 @@ fn agents_reach_the_hub_through_its_relay() -> Result<()> {
         t.text().contains("End all agents") || t.text().contains("Ending")
     });
     t.press("y");
+    t.ended(&h);
+    Ok(())
+}
+#[test]
+fn memory_pressure_is_a_warning() -> Result<()> {
+    let h = home()?;
+    let level = h.path.join("pressure");
+    std::fs::write(&level, "normal")?;
+    let mut ah = h.ah(&[]);
+    ah.env("AGENTHUB_TEST_PRESSURE", &level);
+    let mut t = Terminal::new(ah)?;
+    t.see("Choose an agent below");
+    t.press("claude\r");
+    t.see("pressure normal");
+    std::fs::write(&level, "warning")?;
+    t.see("is under pressure. Ctrl+\\ r saves a capsule");
+    t.press("still here\r");
+    t.see("claude got still here");
+    t.press("\x1cr");
+    t.see("claude on agenthub starts with Read");
+    t.see("pressure high");
+    std::fs::write(&level, "normal")?;
+    t.see("pressure normal");
+    t.press("\x1cq");
     t.ended(&h);
     Ok(())
 }

@@ -18,7 +18,7 @@ This system replaces that chaos with **two lean Rust assistants**:
 
 2. **`agenthub` (Repo 2 — The Shared Brain, Flight Recorder & Fast Eyes)**
    * Imports `memcage` as a normal versioned Rust dependency.
-   * **Few Agents, Hibernate-to-Capsule:** At most three agents of 3 GB run at once, and the shell keeps one of its own. Switching harnesses or hitting idle/yellow memory pressure snapshots a deterministic **Handoff Capsule** (goal, `jj`/Git diff, last test error, dead-ends) and terminates the idle agent—reclaiming **500 MB–2 GB** immediately.
+   * **Few Agents, Hibernate-to-Capsule:** At most three agents of 3 GB run at once, and the line shell keeps one of its own. Switching harnesses or hitting idle/yellow memory pressure snapshots a deterministic **Handoff Capsule** (goal, `jj`/Git diff, last test error, dead-ends) and terminates the idle agent—reclaiming **500 MB–2 GB** immediately.
    * **Code-Anchored Flight Recorder:** Scrubs secrets at ingest, archives lossless raw dumps in BLAKE3 Zstd blobs, and indexes work by `(repo, file_path, line_range, vcs_rev)` in SQLite WAL + FTS5. A sub-5 ms `SessionStart` hook injects a ~300-token table of contents; deep proof is pulled on demand via MCP.
    * **5-Tier Web & UI Escalator (Zero Playwright/Node):** Climbs the cheapest possible ladder—Search API → Rust HTTP/Markdown → Moli Headless JS → Moli On-Demand Paint → Ephemeral `chrome-headless-shell`.
 
@@ -224,6 +224,27 @@ table of contents of the project to `toc/<id>.txt` and that of all projects to
 `toc.txt`. `hub hook SessionStart` reads one of these files and opens no database.
 Cards from before 0.2.0 have no project until their session continues.
 
+### Terminal workspace
+
+`ah` on a terminal runs `hub-tui`. Each pane is an ordinary memcage lease on a
+terminal of its own, started like `ah claude` with its own account, Seatbelt policy and
+relay.
+
+- A thread per pane reads the terminal of the agent into `alacritty_terminal`, and
+  another one writes its input. A panic of this engine is caught, and only that pane
+  gets a new screen. Version 0.26 panics after 4,096 nested keyboard modes.
+- Keys reach the agent as the bytes that the terminal sent. A scanner takes out only
+  the prefix key, the mouse, pasted text and answers to our own questions.
+- The main loop waits for input, output, signals and one-shot timers. Output within
+  8 ms becomes one frame. A frame contains the changed cells only and is wrapped in
+  synchronized output (mode 2026).
+- Footprint and pressure come from the watchdog, which measures every 250 ms anyway.
+  It wakes the workspace after changes of 5 MB or of the pressure level.
+- An agent works if its output keeps a steady rhythm. Echo, resizing and single updates
+  do not count, and nothing reads the text.
+- The first frame does not wait for the store. Recovery after a crash follows it.
+- Leaving, `SIGTERM`, a hangup and a panic restore the terminal and end every lease.
+
 ### Usage from two sources
 
 OTLP spans carry the tokens that a harness reports about itself. The same usage
@@ -294,6 +315,8 @@ agenthub/
 ├── Cargo.toml                   # Depends on memcage-* crates
 ├── docs/
 │   ├── ARCHITECTURE.md
+│   ├── RUNNING_AGENTS.md
+│   ├── WORKSPACE.md
 │   └── ROADMAP_AND_BENCHMARKS.md
 ├── benches/                     # 5-test 16 GB local benchmark suite
 └── crates/
@@ -305,6 +328,7 @@ agenthub/
     ├── hub-trace/               # Code-anchored (repo, file, line_range, rev) index + deterministic cards
     ├── hub-capsule/             # Handoff Capsule builder + Hibernate/Wake controller
     ├── hub-acp/                 # Unified CLI multiplexer (ACP + wrapped PTY escape hatch)
+    ├── hub-tui/                 # Terminal workspace: panes, input, layout and drawing
     ├── hub-web/                 # 5-tier web/UI engine (search, fetch, moli, chrome, a11y, waterfall)
     ├── hub-mcp/                 # Stdio MCP server (memory/handoff + 5 web/UI tools, ~550-tok schema)
     ├── hub-hook/                # Sub-5 ms lifecycle hook binary (SessionStart TOC, PostToolUse, End)
