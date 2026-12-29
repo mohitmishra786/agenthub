@@ -184,10 +184,21 @@ enum Overlay {
         lines: Vec<String>,
         top: usize,
         left: usize,
+        /// The agent whose handoff this shows.
+        back: Option<u32>,
     },
     Ask(Question),
     /// Too many agents run to start this one.
     Limit(Plan),
+    /// Ways to pass on the work of an agent.
+    Export(u32),
+}
+/// Ways to pass on work that need no other pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Out {
+    Copy,
+    File,
+    Preview,
 }
 /// What happens with a capsule once it is saved.
 enum Then {
@@ -203,6 +214,8 @@ enum Event {
     Ended(u32, Result<Option<Ended>>),
     Report(String, Result<String>),
     Capsule(u32, Result<String>, Then),
+    /// A packet of an agent: its text and what became of it.
+    Exported(u32, Out, Result<(String, String)>),
     Notice(String),
 }
 struct Started {
@@ -666,6 +679,7 @@ impl App {
                 Ok(capsule) => self.handed(id, capsule, then),
                 Err(e) => self.say(format!("the capsule could not be saved: {e:#}")),
             },
+            Event::Exported(id, out, done) => self.exported(id, out, done),
             Event::Notice(text) => self.say(text),
         }
     }
@@ -741,37 +755,63 @@ impl App {
         self.redraw = true;
     }
 
+    /// Where the work of an agent is, for the compiler of handoffs.
+    fn work(&self, id: u32) -> Option<Work> {
+        let a = self.agent(id).filter(|a| a.engine.is_some())?;
+        Some(Work {
+            cfg: self.host.config().clone(),
+            kind: a.kind,
+            name: a.name.clone(),
+            workdir: a.workdir.clone(),
+            since: a.since,
+        })
+    }
     /// Saves the state of the focused agent for another one.
     fn hand_off(&mut self, then: Then) {
-        let Some(a) = self.agent(self.focus).filter(|a| a.engine.is_some()) else {
+        let id = self.focus;
+        let Some(work) = self.work(id) else {
             return self.say("there is no agent to hand off from");
         };
         let goal = match &then {
-            Then::Give(words) if words.len() > 1 => words[1..].join(" "),
-            _ => format!(
-                "Continue the work that {} did in {}",
-                a.name,
-                self.host.project()
-            ),
+            Then::Give(words) if words.len() > 1 => Some(words[1..].join(" ")),
+            _ => None,
         };
-        let (id, name, workdir, since) = (a.id, a.name.clone(), a.workdir.clone(), a.since);
-        let kind = a.kind;
-        let home = self.host.config().home.clone();
         let events = self.events.clone();
         self.say("saving a capsule");
         tokio::task::spawn_blocking(move || {
-            let save = || -> Result<String> {
-                let store = hub_store::Store::open(&home)?;
-                let session = kind
-                    .and_then(|k| hub_capsule::latest(&store, k, &workdir, since).transpose())
-                    .transpose()?
-                    .unwrap_or(name);
-                // Without a repository there is no diff, and the rest is still useful.
-                hub_capsule::snapshot(&store, &workdir, &session, &goal, false)
-                    .or_else(|_| hub_capsule::snapshot(&store, &workdir, &session, &goal, true))
+            let save = || {
+                let (db, packet) = work.packet(goal.as_deref())?;
+                hub_handoff::save_capsule(&db, &packet, false)
             };
             let _ = events.send(Event::Capsule(id, save(), then));
         });
+    }
+    /// Passes the work of an agent on without another pane.
+    fn export(&mut self, id: u32, out: Out) {
+        let Some(work) = self.work(id) else {
+            return self.say("there is no agent to hand off from");
+        };
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = events.send(Event::Exported(id, out, work.export(out)));
+        });
+    }
+    fn exported(&mut self, id: u32, out: Out, done: Result<(String, String)>) {
+        match done {
+            Err(e) => self.say(format!("the handoff failed: {e:#}")),
+            Ok((text, title)) if out == Out::Preview => {
+                self.open(title, &text);
+                if let Overlay::Text { back, .. } = &mut self.overlay {
+                    *back = Some(id);
+                }
+            }
+            Ok((text, said)) => {
+                if out == Out::Copy && !text.is_empty() {
+                    self.screen.copy(&text);
+                }
+                self.say(said);
+            }
+        }
     }
     fn handed(&mut self, from: u32, capsule: String, then: Then) {
         self.notice = None;
@@ -843,6 +883,7 @@ impl App {
             lines: text.lines().map(str::to_owned).collect(),
             top: 0,
             left: 0,
+            back: None,
         };
         self.redraw = true;
     }
@@ -1148,6 +1189,7 @@ impl App {
                 lines,
                 mut top,
                 mut left,
+                back,
             } => {
                 let page = usize::from(self.size.ws_row).saturating_sub(8).max(1);
                 match key {
@@ -1159,7 +1201,12 @@ impl App {
                     Key::End => top = lines.len(),
                     Key::Left => left = left.saturating_sub(10),
                     Key::Right => left += 10,
-                    Key::Esc | Key::Enter | Key::Char('q') | Key::Ctrl('c') => return,
+                    Key::Esc | Key::Enter | Key::Char('q') | Key::Ctrl('c') => {
+                        if let Some(id) = back {
+                            self.overlay = Overlay::Export(id);
+                        }
+                        return;
+                    }
                     _ => {}
                 }
                 top = top.min(lines.len().saturating_sub(1));
@@ -1168,6 +1215,7 @@ impl App {
                     lines,
                     top,
                     left,
+                    back,
                 };
             }
             Overlay::Ask(question) => {
@@ -1178,6 +1226,17 @@ impl App {
                     }
                 }
             }
+            Overlay::Export(id) => match key {
+                Key::Char('c') => self.export(id, Out::Copy),
+                Key::Char('f') => self.export(id, Out::File),
+                Key::Char('p') => self.export(id, Out::Preview),
+                Key::Char('t') => {
+                    self.select(id);
+                    self.overlay = Overlay::Line(Line::with("handoff "));
+                }
+                Key::Esc | Key::Char('q') | Key::Ctrl('c') => {}
+                _ => self.overlay = Overlay::Export(id),
+            },
             Overlay::Limit(plan) => match key {
                 Key::Char('h') => self.hand_off(Then::Replace(plan)),
                 Key::Char(c @ '1'..='9') => {
@@ -1240,7 +1299,13 @@ impl App {
             Key::Char('s') => Command::Split(Some(Split::Below), vec![]),
             Key::Char('z') => Command::Zoom,
             Key::Char('x') => Command::Close,
-            Key::Char('h') => Command::Handoff(vec![]),
+            Key::Char('h') => {
+                match self.work(self.focus) {
+                    Some(_) => self.overlay = Overlay::Export(self.focus),
+                    None => self.say("there is no agent to hand off from"),
+                }
+                return;
+            }
             Key::Char('r') => Command::Rotate,
             Key::Char('?') => Command::Help,
             Key::Char('q') => Command::Quit,
@@ -1261,6 +1326,60 @@ impl App {
         self.screen = screen;
         self.drawn = Some(Instant::now());
         result
+    }
+}
+/// What an agent of a pane works on.
+struct Work {
+    cfg: Config,
+    kind: Option<HarnessKind>,
+    name: String,
+    workdir: PathBuf,
+    since: i64,
+}
+impl Work {
+    fn packet(&self, goal: Option<&str>) -> Result<(hub_store::Store, hub_handoff::Packet)> {
+        let db = hub_store::Store::open(&self.cfg.home)?;
+        let session = match self.kind {
+            Some(k) => hub_handoff::session_in(&db, &self.cfg, k, &self.workdir, self.since)?,
+            None => None,
+        };
+        // Without a log of the agent, the state of the project is still useful.
+        let other = format!("Continue the work that {} did here", self.name);
+        let mut request = hub_handoff::Request {
+            goal: goal.or(session.is_none().then_some(&other)),
+            session,
+            root: self.workdir.clone(),
+            only_root: false,
+        };
+        let (packet, _) = hub_handoff::current(&db, &self.cfg, &mut request)?;
+        Ok((db, packet))
+    }
+    /// Returns a text and what to say about it.
+    fn export(&self, out: Out) -> Result<(String, String)> {
+        let (_, packet) = self.packet(None)?;
+        let size = hub_handoff::tokens(&packet.text);
+        let name = &self.name;
+        if out == Out::Preview {
+            let text = packet
+                .text
+                .replace(hub_handoff::PLACE, "a saved handoff has it");
+            return Ok((text, format!("Handoff of {name}, about {size} tokens")));
+        }
+        let mut diff = None;
+        if out == Out::File || packet.diff.is_some() {
+            let saved = hub_handoff::save_file(&self.cfg, &packet)?;
+            if out == Out::File {
+                return Ok((String::new(), format!("saved {}", saved.path.display())));
+            }
+            diff = saved.diff;
+        }
+        let whole = hub_handoff::whole(diff.as_deref());
+        let text = packet.text.replace(hub_handoff::PLACE, &whole);
+        let said = format!("the handoff of {name} is on the clipboard, about {size} tokens");
+        // The terminal is asked where the clipboard of this Mac is not the one of the user.
+        let remote = std::env::var_os("SSH_CONNECTION").is_some();
+        let done = !remote && hub_handoff::copy(&text).is_ok();
+        Ok((if done { String::new() } else { text }, said))
     }
 }
 /// The words that start the same agent again without its first prompt.

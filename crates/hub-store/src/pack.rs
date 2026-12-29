@@ -87,6 +87,44 @@ fn insert(db: &Connection, frame: &Frame, encoder: &mut Encoder) -> Result<i64> 
 }
 
 impl Store {
+    /// Completes the start of a blob ID, as handoffs show it.
+    pub fn evidence(&self, start: &str) -> Result<String> {
+        ensure!(
+            (12..=64).contains(&start.len()) && start.bytes().all(|b| b.is_ascii_hexdigit()),
+            "an evidence ID has 12 to 64 hexadecimal digits"
+        );
+        let start = start.to_ascii_lowercase();
+        if start.len() == 64 {
+            return Ok(start);
+        }
+        let mut found: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT lower(hex(hash)) FROM packed WHERE hash BETWEEN ? AND ? LIMIT 2",
+            )?
+            .query_map(
+                [
+                    digest(&format!("{start:0<64}"))?,
+                    digest(&format!("{start:f<64}"))?,
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        for file in std::fs::read_dir(&self.blobs)?.flatten() {
+            if let Ok(name) = file.file_name().into_string()
+                && name.len() == 64
+                && name.starts_with(&start)
+                && !found.contains(&name)
+            {
+                found.push(name);
+            }
+        }
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => anyhow::bail!("nothing in the archive has this ID"),
+            _ => anyhow::bail!("more than one record starts like this, use a longer ID"),
+        }
+    }
     fn is_packed(&self, hash: &Digest) -> Result<bool> {
         Ok(self
             .db

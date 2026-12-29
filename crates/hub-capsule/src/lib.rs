@@ -147,6 +147,7 @@ pub fn snapshot(
             last_test_error,
             dead_ends,
             blob_refs,
+            packet: None,
         },
         partial,
     )

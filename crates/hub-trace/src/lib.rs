@@ -11,14 +11,17 @@ use std::{
     process::Command,
 };
 
+mod state;
+pub use state::{Change, State, clean_diff, state};
+
 fn run(root: &Path, bin: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(bin).args(args).current_dir(root).output()?;
     ensure!(out.status.success(), "{bin} could not read workspace state");
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
-/// Runs Git in a repository whose settings may come from an agent. They must not be
-/// able to start programs, because this runs outside the sandbox of the agent.
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+/// Options for Git in a repository whose settings may come from an agent. They must not
+/// be able to start programs, because this runs outside the sandbox of the agent.
+fn safe_settings(root: &Path) -> Vec<String> {
     let mut all = vec![
         "-c".to_owned(),
         "core.fsmonitor=false".into(),
@@ -42,6 +45,10 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
             all.extend(["-c".into(), format!("{name}.{setting}={value}")]);
         }
     }
+    all
+}
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let mut all = safe_settings(root);
     all.extend(args.iter().map(|a| a.to_string()));
     run(
         root,

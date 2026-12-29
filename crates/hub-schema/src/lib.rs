@@ -43,6 +43,9 @@ pub struct HandoffCapsule {
     pub last_test_error: Option<String>,
     pub dead_ends: Vec<String>,
     pub blob_refs: Vec<String>,
+    /// The whole handoff as text, ready to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet: Option<String>,
 }
 
 pub type HubError = anyhow::Error;
@@ -196,6 +199,85 @@ impl Default for Skills {
     }
 }
 
+/// Handoffs between agents, and the summaries that models write for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Handoff {
+    /// Most tokens of a packet.
+    pub tokens: usize,
+    /// Longest wait for Git, in milliseconds.
+    pub git_ms: u64,
+    /// Projects, by folder, whose handoffs are also added to a CHRONICLE.md.
+    pub chronicle: Vec<String>,
+    /// Let a small model summarize the session at `steps`.
+    pub checkpoints: bool,
+    /// Percent of the five-hour limit at which that happens.
+    pub steps: Vec<u8>,
+    /// Percent of the context window at which it happens too.
+    pub context_step: u8,
+    /// Nothing is summarized again before there are this many turns or changed files.
+    pub min_turns: u32,
+    pub min_files: u32,
+    /// Tokens that a model gets to read, and the most it may ever get.
+    pub digest_tokens: usize,
+    pub digest_max_tokens: usize,
+    pub timeout_secs: u64,
+    pub memory_mb: u64,
+    /// Who summarizes the sessions of a harness, if not its own small model.
+    pub summarizer: BTreeMap<String, Summarizer>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Summarizer {
+    pub model: Option<String>,
+    /// A program that reads the prompt from standard input and prints the summary.
+    pub command: Option<Vec<String>>,
+    /// API account from `[auth.profiles]`.
+    pub profile: Option<String>,
+    pub memory_mb: Option<u64>,
+}
+impl Default for Handoff {
+    fn default() -> Self {
+        Self {
+            tokens: 1800,
+            git_ms: 35,
+            chronicle: vec![],
+            checkpoints: false,
+            steps: vec![20, 40, 60, 80, 90],
+            context_step: 80,
+            min_turns: 5,
+            min_files: 3,
+            digest_tokens: 20_000,
+            digest_max_tokens: 25_000,
+            timeout_secs: 25,
+            memory_mb: 512,
+            summarizer: BTreeMap::new(),
+        }
+    }
+}
+impl Handoff {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            (600..=8000).contains(&self.tokens),
+            "handoff.tokens must be between 600 and 8000"
+        );
+        ensure!(
+            self.digest_tokens <= self.digest_max_tokens
+                && (2000..=50_000).contains(&self.digest_max_tokens),
+            "handoff.digest_max_tokens must be between 2000 and 50000, and not below digest_tokens"
+        );
+        ensure!(
+            self.steps.iter().all(|s| (1..=99).contains(s)),
+            "handoff.steps must be between 1 and 99"
+        );
+        ensure!(
+            (5..=300).contains(&self.timeout_secs) && (128..=4096).contains(&self.memory_mb),
+            "handoff.timeout_secs or handoff.memory_mb is out of range"
+        );
+        Ok(())
+    }
+}
+
 /// The terminal workspace that `ah` opens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -287,6 +369,7 @@ pub struct Config {
     pub presets: BTreeMap<String, auth::Preset>,
     pub skills: Skills,
     pub workspace: Workspace,
+    pub handoff: Handoff,
     /// Agents that may run at the same time.
     pub max_agents: u32,
     /// How deep delegated agents may delegate again.
@@ -343,6 +426,7 @@ impl Default for Config {
             presets: BTreeMap::new(),
             skills: Skills::default(),
             workspace: Workspace::default(),
+            handoff: Handoff::default(),
             max_agents: 3,
             max_delegate_depth: 1,
             logs: Logs::default(),
@@ -445,6 +529,7 @@ impl Config {
             "workspace.scrollback must be at most 100000 lines"
         );
         cfg.workspace.prefix_byte()?;
+        cfg.handoff.check()?;
         cfg.check_accounts()?;
         Ok(cfg)
     }

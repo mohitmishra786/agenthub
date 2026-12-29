@@ -1665,6 +1665,7 @@ dependencies = [
  "hub-acp",
  "hub-adapters",
  "hub-capsule",
+ "hub-handoff",
  "hub-hook",
  "hub-ingest",
  "hub-mcp",
@@ -1687,6 +1688,23 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "hub-handoff"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "hub-adapters",
+ "hub-capsule",
+ "hub-ingest",
+ "hub-redact",
+ "hub-schema",
+ "hub-store",
+ "hub-trace",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1731,6 +1749,7 @@ dependencies = [
  "anyhow",
  "hub-acp",
  "hub-capsule",
+ "hub-handoff",
  "hub-hook",
  "hub-redact",
  "hub-schema",
@@ -1799,6 +1818,7 @@ dependencies = [
  "crossterm",
  "hub-acp",
  "hub-capsule",
+ "hub-handoff",
  "hub-schema",
  "hub-store",
  "memcage-core",

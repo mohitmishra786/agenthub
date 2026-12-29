@@ -306,6 +306,6 @@ fn compact_upgrade_preserves_archive_and_cursor() -> Result<()> {
         vacuum: true,
         ..Default::default()
     })?;
-    assert!(tmp.path().join("state.db").metadata()?.len() < 240000);
+    assert!(tmp.path().join("state.db").metadata()?.len() < 300_000);
     Ok(())
 }

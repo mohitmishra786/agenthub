@@ -29,6 +29,7 @@ clap.workspace = true
 hub-acp.workspace = true
 hub-adapters.workspace = true
 hub-capsule.workspace = true
+hub-handoff.workspace = true
 hub-hook.workspace = true
 hub-ingest.workspace = true
 hub-mcp.workspace = true

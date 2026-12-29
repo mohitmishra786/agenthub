@@ -8,6 +8,7 @@ members = [
     "crates/hub-ingest",
     "crates/hub-trace",
     "crates/hub-capsule",
+    "crates/hub-handoff",
     "crates/hub-acp",
     "crates/hub-web",
     "crates/hub-mcp",
@@ -43,6 +44,7 @@ hub-adapters = { path = "crates/hub-adapters" }
 hub-ingest = { path = "crates/hub-ingest" }
 hub-trace = { path = "crates/hub-trace" }
 hub-capsule = { path = "crates/hub-capsule" }
+hub-handoff = { path = "crates/hub-handoff" }
 hub-acp = { path = "crates/hub-acp" }
 hub-tui = { path = "crates/hub-tui" }
 hub-mcp = { path = "crates/hub-mcp" }

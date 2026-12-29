@@ -60,6 +60,28 @@ pub(crate) fn tidy(cfg: &Config, stop: impl Fn() -> bool) -> Result<bool> {
     }
     Ok(packed.more)
 }
+/// Reads the logs of one harness that changed last, as far as the time allows.
+pub fn recent(cfg: &Config, db: &Store, kind: HarnessKind, within: Duration) -> Result<()> {
+    let mut files = vec![];
+    for root in discovery::roots(cfg, kind) {
+        if root.try_exists()? {
+            let _ = collect(kind, &root, cfg, 0, &mut files);
+        }
+    }
+    files.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+    let budget = Budget {
+        deadline: Some(Instant::now() + within),
+        stop: None,
+    };
+    for (_, path, _) in files.iter().take(3) {
+        if budget.spent() {
+            break;
+        }
+        // The pass over all logs reports the ones that cannot be read.
+        let _ = tail_within(db, kind, path, false, false, &budget);
+    }
+    Ok(())
+}
 /// Give each harness one time slice. Return whether all logs were read to the end.
 pub fn pass(
     cfg: &Config,
@@ -68,6 +90,9 @@ pub fn pass(
     stop: Option<&AtomicBool>,
 ) -> Result<bool> {
     let db = Store::open(&cfg.home)?;
+    if !dry {
+        db.signals_missing()?;
+    }
     let mut done = true;
     let mut failed = Ok(());
     for kind in discovery::HARNESSES {
@@ -101,7 +126,57 @@ pub fn pass(
             }
         }
     }
+    if done && !dry {
+        done = backlog(&db, slice, stop)?;
+    }
     failed.map(|()| done)
+}
+/// Takes the signals of sessions that were archived without them. Returns whether
+/// none are left.
+fn backlog(db: &Store, slice: Option<Duration>, stop: Option<&AtomicBool>) -> Result<bool> {
+    let budget = Budget {
+        deadline: slice.map(|s| Instant::now() + s),
+        stop,
+    };
+    while let Some(session) = db.signals_pending(None)? {
+        // A session is read as a whole, however long that takes.
+        if budget.spent() {
+            return Ok(false);
+        }
+        recover(db, &session, stop)?;
+    }
+    Ok(true)
+}
+/// Reads the archived records of one session again, for its signals only.
+pub fn recover(db: &Store, session: &str, stop: Option<&AtomicBool>) -> Result<()> {
+    let mut after = 0;
+    let mut facts: Option<Recorder> = None;
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        let rows = db.archived(session, after, BATCH_RECORDS)?;
+        let Some((last, ..)) = rows.last() else { break };
+        after = *last;
+        db.batch(|| {
+            for (_, origin, blob) in &rows {
+                let (Ok(kind), Ok(row)) = (
+                    HarnessKind::parse(origin),
+                    // A damaged record must not hide the others.
+                    db.get(blob)
+                        .and_then(|text| Ok(serde_json::from_slice::<Value>(&text)?)),
+                ) else {
+                    continue;
+                };
+                let facts = facts.get_or_insert_with(|| Recorder::new(db, kind));
+                // The folder of the session is in its rows.
+                hub_adapters::events::read(kind, &row, &mut facts.context);
+                facts.signals(session, &row, Some(blob))?;
+            }
+            facts.as_mut().map_or(Ok(()), Recorder::flush)
+        })?;
+    }
+    db.signals_done(session)
 }
 pub(crate) fn collect(
     kind: HarnessKind,
@@ -214,10 +289,13 @@ impl Log<'_> {
                 usage_key: usage.as_deref(),
             },
         )?;
-        self.facts.row(&self.session, &raw)
+        self.facts
+            .row(&self.session, &raw, &hash(payload.as_bytes()))
     }
     /// Keeps the folder and the model for the next rows of this log.
-    fn remember(&self) -> Result<()> {
+    fn remember(&mut self) -> Result<()> {
+        self.facts.flush()?;
+        self.db.signals_covered()?;
         // A folder that has to be redacted is not worth keeping.
         let context = &self.facts.context;
         let cwd = context.cwd.as_ref().and_then(|c| c.to_str());
@@ -388,6 +466,29 @@ const BATCH_TIME: Duration = Duration::from_millis(100);
 pub fn tail(store: &Store, h: HarnessKind, p: &Path, prune: bool, dry: bool) -> Result<()> {
     tail_within(store, h, p, prune, dry, &Budget::default()).map(|_| ())
 }
+/// Reads what a session wrote since the last pass, so that a handoff has its latest
+/// turns also without a daemon. Returns whether its older records had to be read first.
+pub fn catch_up(store: &Store, session: &hub_store::Session, within: Duration) -> Result<bool> {
+    let slow = store.signals_pending(Some(&session.id))?.is_some();
+    if slow {
+        recover(store, &session.id, None)?;
+    }
+    if let (Some(log), Some(source), Ok(kind)) = (
+        &session.log,
+        &session.source,
+        HarnessKind::parse(&session.origin),
+    ) && let Ok(meta) = fs::metadata(log)
+        && meta.len() > store.checkpoint(source)?.max(0) as u64
+    {
+        let budget = Budget {
+            deadline: Some(Instant::now() + within),
+            stop: None,
+        };
+        // Another program may have deleted or changed the log.
+        let _ = tail_within(store, kind, Path::new(log), false, false, &budget);
+    }
+    Ok(slow)
+}
 /// Return whether the log was read to its end.
 fn tail_within(
     store: &Store,
@@ -528,6 +629,15 @@ fn tail_within(
         line,
         facts,
     };
+    if ext == "jsonl"
+        && !packed
+        && let Some(path) = p.to_str().filter(|p| clean(p) == *p)
+    {
+        // Only sessions of their own, and not those of subagents.
+        if log.parent.is_none() {
+            log.facts.log = Some((path.into(), log.source.clone()));
+        }
+    }
     if let Some(snapshot) = snapshot {
         let initial =
             history::boundary(store, &db_key)?.map_or((0, 0), |(hi, _, _, cutoff)| (hi, cutoff));
@@ -537,13 +647,17 @@ fn tail_within(
             .query_map([&log.source], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in pending {
-            store.batch(|| snapshot.read(id - 1, id, (0, 0), |i, v| log.opencode(i, v)))?;
+            store.batch(|| {
+                snapshot.read(id - 1, id, (0, 0), |i, v| log.opencode(i, v))?;
+                log.remember()
+            })?;
         }
         while let Some(last)=store.batch(||{
             let last=snapshot.read(offset,i64::MAX,initial,|i,v|log.opencode(i,v))?;
             if let Some(id)=last {
                 store.db.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(source) DO UPDATE SET off=max(off,excluded.off)",params![log.source,id])?;
             }
+            log.remember()?;
             Ok(last)
         })? {
             offset=last;
@@ -579,7 +693,7 @@ fn tail_within(
                 for (i, m) in messages.iter().enumerate().skip(offset as usize) {
                     log.ingest(i as i64 + 1, &m.to_string(), false)?;
                 }
-                Ok(())
+                log.remember()
             })?;
         }
         return Ok(true);

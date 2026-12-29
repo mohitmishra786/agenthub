@@ -106,12 +106,19 @@ pub(crate) fn draw(app: &App, b: &mut Buffer) -> Wishes {
                     lines,
                     top,
                     left,
+                    back,
                 } => {
                     popup(b, title, lines, *top, *left);
-                    put(b, 1, bar, width, "arrows scroll, Esc closes", BAR);
+                    let esc = if back.is_some() {
+                        "goes back"
+                    } else {
+                        "closes"
+                    };
+                    put(b, 1, bar, width, &format!("arrows scroll, Esc {esc}"), BAR);
                 }
                 Overlay::Ask(question) => ask(app, b, bar, question),
                 Overlay::Limit(plan) => limit(app, b, bar, &plan.words[0]),
+                Overlay::Export(id) => export(app, b, bar, *id),
             }
         }
     }
@@ -414,6 +421,27 @@ fn menu(app: &App, b: &mut Buffer, y: u16) {
         x = put(b, x, y, width, &format!(" {about}  "), BAR);
     }
     put(b, x, y, width, &format!("{} send it", app.prefix()), BAR);
+}
+fn export(app: &App, b: &mut Buffer, y: u16, id: u32) {
+    let width = b.area.width;
+    let name = app.agent(id).map_or("", |a| a.name.as_str());
+    let title = format!("Handoff of {name}: ");
+    // The keys matter more than the title.
+    let mut x = 1;
+    if width >= 100 {
+        x = put(b, x, y, width, &title, BAR);
+    }
+    for (key, about) in [
+        ("c", "copy"),
+        ("f", "save file"),
+        ("t", "send to pane"),
+        ("p", "preview"),
+        ("Esc", "cancel"),
+    ] {
+        let style = BAR.fg(ACCENT).add_modifier(Modifier::BOLD);
+        x = put(b, x, y, width, &format!("[{key}]"), style);
+        x = put(b, x, y, width, &format!(" {about}  "), BAR);
+    }
 }
 /// Draws the command line with its choices, and returns the column of the cursor.
 fn typing(app: &App, b: &mut Buffer, y: u16, line: &command::Line) -> u16 {

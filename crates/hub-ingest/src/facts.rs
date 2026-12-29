@@ -1,10 +1,13 @@
 //! Turns rows of logs, and the telemetry of the harnesses, into the tables behind
 //! `ah telemetry` and the trace index.
 use anyhow::Result;
-use hub_adapters::events::{self, Context, Edit, Event};
+use hub_adapters::{
+    events::{self, Context, Edit, Event},
+    signals::{self, Signal},
+};
 use hub_redact::clean;
 use hub_schema::{AgentTraceEdge, AuthMode, HarnessKind};
-use hub_store::{ModelUsage, Store, ToolCall, hash};
+use hub_store::{Kind, Limits, ModelUsage, Seen, Store, ToolCall, hash, millis};
 use hub_trace::{Place, WHOLE};
 use serde_json::Value;
 use std::{
@@ -29,6 +32,11 @@ pub(crate) struct Recorder<'a> {
     places: HashMap<PathBuf, Option<Place>>,
     projects: HashSet<(String, PathBuf)>,
     pub edges: u64,
+    /// Sessions of the current batch, and the time of the latest row.
+    seen: HashMap<String, Seen>,
+    time: i64,
+    /// The log that is being read, and its name in the store.
+    pub log: Option<(String, String)>,
 }
 impl<'a> Recorder<'a> {
     pub fn new(db: &'a Store, kind: HarnessKind) -> Self {
@@ -39,13 +47,124 @@ impl<'a> Recorder<'a> {
             places: HashMap::new(),
             projects: HashSet::new(),
             edges: 0,
+            seen: HashMap::new(),
+            time: 0,
+            log: None,
         }
     }
     /// Records one row as it was before redaction.
-    pub fn row(&mut self, session: &str, row: &Value) -> Result<()> {
+    pub fn row(&mut self, session: &str, row: &Value, blob: &str) -> Result<()> {
         let events = events::read(self.kind, row, &mut self.context);
         let time = events::time(self.kind, row);
-        self.events(session, time, events)
+        self.events(session, time, events)?;
+        self.signals(session, row, Some(blob))
+    }
+    /// Records what a handoff needs from one row, which may be scrubbed already.
+    pub fn signals(&mut self, session: &str, row: &Value, blob: Option<&str>) -> Result<()> {
+        let time = events::time(self.kind, row).or_else(|| row["ts"].as_i64());
+        let found = signals::read(self.kind, row);
+        // Not every row has a time. It is that of the row before.
+        self.time = match (time, self.time) {
+            (Some(time), _) => time,
+            // The first row of this pass only notes a setting.
+            (None, 0) if found.is_empty() => return Ok(()),
+            (None, 0) => millis(),
+            (None, before) => before,
+        };
+        let ts = self.time;
+        let cwd = &self.context.cwd;
+        let seen = self.seen.entry(session.into()).or_insert_with(|| Seen {
+            cwd: cwd
+                .as_ref()
+                .and_then(|c| c.to_str())
+                .filter(|c| clean(c) == *c)
+                .map(Into::into),
+            first: ts,
+            last: ts,
+            ..Default::default()
+        });
+        (seen.first, seen.last) = (seen.first.min(ts), seen.last.max(ts));
+        for (n, signal) in found.into_iter().enumerate() {
+            let mut s = hub_store::Signal::new(ts, Kind::Call);
+            let key = match signal {
+                Signal::Quota(q) => {
+                    seen.context = q.context.or(seen.context);
+                    if q.five.is_some() || q.week.is_some() {
+                        self.db.limits_seen(
+                            self.kind.name(),
+                            &Limits {
+                                five: q.five,
+                                five_reset: q.five_reset,
+                                week: q.week,
+                                week_reset: q.week_reset,
+                                ts,
+                                limited: None,
+                            },
+                        )?;
+                    }
+                    continue;
+                }
+                Signal::Call { id, tool, input } => {
+                    (s.tool, s.body) = (Some(tool), Some(input));
+                    format!("call:{id}")
+                }
+                Signal::Result {
+                    id,
+                    call,
+                    ok,
+                    code,
+                    error,
+                } => {
+                    if let Some((tool, input)) = call {
+                        (s.tool, s.body) = (Some(tool), Some(input));
+                    }
+                    (s.ok, s.code, s.detail) = (Some(ok), code, error);
+                    format!("call:{id}")
+                }
+                Signal::Limit(text) => {
+                    seen.limited = Some(ts);
+                    let limits = Limits {
+                        ts,
+                        limited: Some(ts),
+                        ..Default::default()
+                    };
+                    self.db.limits_seen(self.kind.name(), &limits)?;
+                    (s.kind, s.body) = (Kind::Limit, Some(text));
+                    format!("limit:{ts}")
+                }
+                Signal::Prompt(text) => {
+                    s.kind = Kind::Prompt;
+                    let key = format!("0:{ts}:{n}:{}", hash(text.as_bytes()));
+                    s.body = Some(text);
+                    key
+                }
+                Signal::Reply(text) => {
+                    s.kind = Kind::Reply;
+                    let key = format!("1:{ts}:{n}:{}", hash(text.as_bytes()));
+                    s.body = Some(text);
+                    key
+                }
+                Signal::Recap(text) => {
+                    s.kind = Kind::Recap;
+                    let key = format!("2:{ts}:{n}");
+                    s.body = Some(text);
+                    key
+                }
+            };
+            if s.kind != Kind::Call || s.detail.is_some() {
+                s.blob = blob.map(Into::into);
+            }
+            self.db.signal(session, &key, &s)?;
+        }
+        Ok(())
+    }
+    /// Ends a batch: writes what was seen of its sessions.
+    pub fn flush(&mut self) -> Result<()> {
+        let log = self.log.as_ref().map(|(p, s)| (p.as_str(), s.as_str()));
+        for (id, seen) in self.seen.drain() {
+            self.db.seen(&id, self.kind.name(), &seen, log)?;
+        }
+        Ok(())
     }
     pub fn events(&mut self, session: &str, time: Option<i64>, events: Vec<Event>) -> Result<()> {
         let (kind, origin) = (self.kind, self.kind.name());

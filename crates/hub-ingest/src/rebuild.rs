@@ -77,7 +77,8 @@ impl Reader<'_> {
             self.done.insert(self.session.clone());
         }
         self.rows += 1;
-        self.recorder.events(&self.session, self.time, found)
+        self.recorder.events(&self.session, self.time, found)?;
+        self.recorder.signals(&self.session, row, None)
     }
     fn lines(&mut self, mut input: Box<dyn BufRead>) -> Result<()> {
         let mut bytes = vec![];
@@ -96,8 +97,10 @@ impl Reader<'_> {
                         self.row(&row)?;
                     }
                 }
+                self.recorder.flush()?;
                 Ok(true)
             })?;
+            db.batch(|| self.recorder.flush())?;
         }
         Ok(())
     }

@@ -345,6 +345,47 @@ fn handoff_to_new_and_open_agents() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_action_bar_exports_a_handoff() -> Result<()> {
+    let h = home()?;
+    let clipboard = h.path.join("clipboard");
+    let mut ah = h.ah(&[]);
+    h.tool("clip", &format!("exec cat > '{}'", clipboard.display()))?;
+    ah.env("AGENTHUB_CLIPBOARD", h.path.join("bin/clip"));
+    let mut t = Terminal::new(ah)?;
+    t.see("Choose an agent below");
+    t.press("\x1b\x1ch");
+    t.see("there is no agent to hand off from");
+    t.press("\x1c/claude\r");
+    t.see("claude on agenthub");
+    t.press("\x1ch");
+    t.see("[c] copy  [f] save file");
+    t.see("[t] send to pane  [p] preview  [Esc] cancel");
+    t.press("p");
+    t.see("# Handoff:");
+    t.see("Continue the work that claude did here");
+    t.press("\x1b");
+    t.see("[c] copy");
+    t.press("c");
+    t.see("claude is on the clipboard");
+    assert!(std::fs::read_to_string(&clipboard)?.starts_with("# Handoff:"));
+    t.press("\x1chf");
+    t.see("saved /");
+    t.press("\x1cht");
+    t.see("handoff claude");
+    t.press("\x1b");
+    t.wait("the line is closed", |t| t.bar().contains("idle"));
+    t.press("\x1ch");
+    t.see("[c] copy");
+    t.press("\x1b");
+    t.wait("the action bar is closed", |t| t.bar().contains("idle"));
+    // The agent has the keys again.
+    t.press("four\r");
+    t.see("claude got four");
+    t.press("\x1cq");
+    t.ended(&h);
+    Ok(())
+}
+#[test]
 fn the_limit_offers_a_way_out() -> Result<()> {
     let h = home()?;
     h.config("max_agents = 2\n")?;

@@ -2,6 +2,7 @@
 
 mod doctor;
 mod gc;
+mod handoff;
 mod init;
 mod launch;
 mod skills;
@@ -120,11 +121,13 @@ enum Command {
     },
     /// Serve MCP over stdio.
     Mcp,
-    /// Prepare a handoff capsule.
-    Handoff {
-        goal: String,
-        #[arg(long, default_value = "manual")]
-        session: String,
+    /// Compile what the next agent needs to know, without a model.
+    #[command(long_about = handoff::ABOUT)]
+    Handoff(handoff::Handoff),
+    /// Print an archived record that a handoff names.
+    ReadBlob {
+        /// Its ID, or at least the first 12 characters.
+        id: String,
     },
     /// List or delete handoff capsules.
     Capsule {
@@ -528,16 +531,12 @@ fn main() -> anyhow::Result<ExitCode> {
             "{}",
             serde_json::to_string_pretty(&hub_ingest::rebuild::run(&Config::load()?, days)?)?
         ),
-        Some(Command::Handoff { goal, session }) => println!(
-            "{}",
-            hub_capsule::snapshot(
-                &hub_store::Store::open(&Config::load()?.home)?,
-                &std::env::current_dir()?,
-                &session,
-                &goal,
-                false
-            )?
-        ),
+        Some(Command::Handoff(plan)) => return handoff::run(plan),
+        Some(Command::ReadBlob { id }) => {
+            let db = hub_store::Store::open(&Config::load()?.home)?;
+            let id = db.evidence(&id)?;
+            println!("{}", String::from_utf8(db.get(&id)?)?);
+        }
         Some(Command::Capsule { command }) => {
             let db = hub_store::Store::open(&Config::load()?.home)?;
             match command {

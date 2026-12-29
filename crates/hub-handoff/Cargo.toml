@@ -1,0 +1,22 @@
+[package]
+name = "hub-handoff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hub-adapters.workspace = true
+hub-capsule.workspace = true
+hub-ingest.workspace = true
+hub-redact.workspace = true
+hub-schema.workspace = true
+hub-store.workspace = true
+hub-trace.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

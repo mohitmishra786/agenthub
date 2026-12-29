@@ -186,6 +186,9 @@ pub(super) fn expire(tx: &Connection, cutoff: i64) -> Result<()> {
         "DELETE FROM runs WHERE ended<?",
         "DELETE FROM timings WHERE ts<?",
         "DELETE FROM edges WHERE ts<?",
+        "DELETE FROM signals WHERE ts<?",
+        "DELETE FROM signal_sessions WHERE updated<?",
+        "DELETE FROM summaries WHERE ts<?",
     ] {
         tx.execute(sql, [cutoff])?;
     }

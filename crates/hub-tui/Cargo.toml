@@ -20,6 +20,7 @@ tokio.workspace = true
 anyhow.workspace = true
 hub-acp.workspace = true
 hub-capsule.workspace = true
+hub-handoff.workspace = true
 hub-schema.workspace = true
 hub-store.workspace = true
 memcage-core.workspace = true

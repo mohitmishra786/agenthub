@@ -8,6 +8,7 @@ pub mod opencode;
 pub mod pruner;
 pub mod shell;
 pub mod shorten;
+pub mod signals;
 pub mod snapshot;
 use hub_redact::Scrubbed;
 use hub_schema::HarnessKind;

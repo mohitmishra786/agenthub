@@ -42,8 +42,8 @@ pub fn tools() -> Vec<Tool> {
         ("trace_for_files","Find sessions by path and optional line range",json!({"files":{"type":"array","items":string},"repo":string,"start":integer,"end":integer,"rev":string}),"files"),
         ("search_sessions","Search archived sessions",json!({"query":string,"origin":{"enum":hub_store::ORIGINS},"project":{"type":"string","description":"Folder"},"limit":{"type":"integer","maximum":100}}),"query"),
         ("read_blob","Read scrubbed evidence",json!({"id":string}),"id"),
-        ("capsule_read","Read a handoff",json!({"id":string}),"id"),
-        ("capsule_write","Save a handoff",json!({"capsule":{"type":"object"},"session":string}),"capsule"),
+        ("capsule_read","Read a handoff by ID, or compile one from a session, the latest of a harness, or the latest here",json!({"id":string,"session":string,"last":string,"full":{"type":"boolean","description":"With the whole diff"}}),""),
+        ("capsule_write","Save a handoff. Without capsule it is compiled from a session and also written to a file",json!({"capsule":{"type":"object"},"session":string,"last":string,"goal":string}),""),
         ("delegate","Run a sequential child from a capsule",json!({"harness":string,"mode":{"enum":["implement","review","test","sequential"]},"capsule_id":string,"clone":{"type":"boolean"},"sandbox":{"type":"string","minLength":1},"profile":string,"max_budget_usd":{"type":"number"}}),"harness"),
         ("web_search","Search the web",json!({"query":string}),"query"),
         ("web_fetch","Fetch readable text",json!({"url":string}),"url"),
@@ -106,13 +106,62 @@ pub fn memory(cfg: &Config, root: &Path, name: &str, v: &Value) -> Result<Value>
                 }
             )?)
         }
-        "read_blob" => json!(String::from_utf8(db.get(str_arg("id")?)?)?),
-        "capsule_read" => json!(hub_capsule::read(&db, str_arg("id")?)?),
+        "read_blob" => {
+            let id = db.evidence(str_arg("id")?)?;
+            json!(String::from_utf8(db.get(&id)?)?)
+        }
+        "capsule_read" if v["id"].is_null() => {
+            let (p, slow) = compiled(cfg, &db, root, v)?;
+            let place = "call this tool again with `full` set to true";
+            let mut answer = json!({"packet":p.text.replace(hub_handoff::PLACE, place)});
+            if v["full"] == true {
+                answer["vcs_diff"] = json!(p.diff);
+            }
+            if slow {
+                answer["note"] = json!("This session was read from the archive first");
+            }
+            answer
+        }
+        "capsule_read" => {
+            let mut c = json!(hub_capsule::read(&db, str_arg("id")?)?);
+            // The packet has the parts that matter of the rest.
+            if c["packet"].is_string() && v["full"] != true {
+                c = json!({"packet":c["packet"],"goal":c["goal"]});
+            }
+            c
+        }
+        "capsule_write" if v["capsule"].is_null() => {
+            let (p, _) = compiled(cfg, &db, root, v)?;
+            let saved = hub_handoff::save_file(cfg, &p)?;
+            json!({"id":hub_handoff::save_capsule(&db, &p, false)?,"path":saved.path,"diff":saved.diff})
+        }
         "capsule_write" => {
             json!({"id":hub_capsule::save(&db,v["session"].as_str().unwrap_or("mcp"),&serde_json::from_value(v["capsule"].clone())?,false)?})
         }
         _ => anyhow::bail!("unknown tool"),
     })
+}
+/// Compiles the handoff that an agent asks for. It sees the repository of its own
+/// project only.
+fn compiled(
+    cfg: &Config,
+    db: &Store,
+    root: &Path,
+    v: &Value,
+) -> Result<(hub_handoff::Packet, bool)> {
+    let choice = hub_handoff::Choice {
+        session: v["session"].as_str(),
+        last: v["last"].as_str(),
+    };
+    let session = hub_handoff::find(db, root, choice)?;
+    anyhow::ensure!(session.is_some(), "there is no session of this project yet");
+    let mut request = hub_handoff::Request {
+        session,
+        goal: v["goal"].as_str(),
+        root: root.into(),
+        only_root: true,
+    };
+    hub_handoff::current(db, cfg, &mut request)
 }
 /// The browser and the search run outside the sandbox of the agent, and must not
 /// give it a network that it does not have.

@@ -9,6 +9,8 @@ pub use facts::{ModelUsage, Run, RunEnd, ToolCall, millis};
 mod pack;
 mod search;
 pub use search::{ORIGINS, Scope};
+mod signals;
+pub use signals::{Kind, Limits, Seen, Session, Signal, Summary};
 mod space;
 mod spans;
 use anyhow::{Context, Result, ensure};
@@ -180,6 +182,7 @@ impl Store {
         if version < 9 {
             db.execute_batch(include_str!("v9.sql"))?;
         }
+        signals::initialize(&db)?;
         maintenance.lock_shared()?;
         Ok(Self {
             db,
