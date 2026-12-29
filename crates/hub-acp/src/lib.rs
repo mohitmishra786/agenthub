@@ -14,7 +14,7 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, ensure};
 use hub_capsule::{
     Retired, Watch,
-    lease::{Ended, IDLE_WARNING, Job, Lease},
+    lease::{Ended, IDLE_WARNING, Job, Lease, Meter},
     preset::{self, Launch},
     read, snapshot,
 };
@@ -488,6 +488,54 @@ pub async fn launch(
         on_pipes(cfg, job).await
     }
 }
+/// An agent on a terminal that somebody else draws.
+pub struct Attached {
+    pub lease: Lease,
+    /// The other end of the terminal. It has to be read until the agent has ended.
+    pub screen: std::os::fd::OwnedFd,
+    pub meter: std::sync::Arc<Meter>,
+    /// Its tools and hooks need it until the agent has ended.
+    pub relay: Option<Relay>,
+}
+/// Starts the command line of a harness on a new terminal. It needs the runtime for the
+/// relay, and may block for a moment. `None` removes a variable.
+pub fn attach(
+    cfg: &Config,
+    h: &Harness,
+    args: Vec<String>,
+    size: rustix::termios::Winsize,
+    env: &[(&str, Option<&str>)],
+) -> Result<Attached> {
+    let mut all = vendor::program(cfg, h)?;
+    all.extend(args);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let watch = Watch::new(cfg.home.clone(), h.name.clone(), "raw terminal".into(), tx)?;
+    let (mut job, relay) = job(cfg, h, all, Purpose::Direct, watch, 0)?;
+    for (name, value) in env {
+        match value {
+            Some(value) => job.command.env(name, value),
+            None => job.command.env_remove(name),
+        };
+    }
+    let meter = job.meter.clone();
+    let pair = terminal_pair(size)?;
+    Ok(Attached {
+        lease: job.on_terminal(cfg, pair.slave)?,
+        screen: pair.master,
+        meter,
+        relay,
+    })
+}
+/// A new terminal that no other program inherits.
+fn terminal_pair(size: rustix::termios::Winsize) -> Result<nix::pty::OpenptyResult> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let pair = nix::pty::openpty(None, None)?;
+    for fd in [&pair.master, &pair.slave] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    }
+    rustix::termios::tcsetwinsize(&pair.master, size)?;
+    Ok(pair)
+}
 /// Waits for the agent, or ends it when the hub is told to stop.
 struct Signals([tokio::signal::unix::Signal; 3]);
 impl Signals {
@@ -581,12 +629,7 @@ async fn on_terminal(cfg: &Config, job: Job) -> Result<Option<Ended>> {
     // Before the first size is read, so that no change is missed.
     let mut resize = signal(SignalKind::window_change())?;
     let mut signals = Signals::new()?;
-    let pair = nix::pty::openpty(None, None)?;
-    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-    for fd in [&pair.master, &pair.slave] {
-        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-    }
-    rustix::termios::tcsetwinsize(&pair.master, terminal_size())?;
+    let pair = terminal_pair(terminal_size())?;
     let screen = pair.master.try_clone()?;
     let mut output = std::fs::File::from(pair.master);
     let mut input = output.try_clone()?;
@@ -626,7 +669,7 @@ fn show(output: &mut impl std::io::Read) -> std::io::Result<()> {
     }
 }
 /// Size of the terminal of the hub, or a common one when there is none.
-fn terminal_size() -> rustix::termios::Winsize {
+pub fn terminal_size() -> rustix::termios::Winsize {
     let sizes = [
         rustix::termios::tcgetwinsize(std::io::stdout()),
         rustix::termios::tcgetwinsize(std::io::stdin()),

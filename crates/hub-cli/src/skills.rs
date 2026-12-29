@@ -9,8 +9,13 @@ pub fn list(cfg: &Config, json: bool) -> Result<()> {
     let v = hub_capsule::skills::list(cfg, &std::env::current_dir()?)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
-        return Ok(());
+    } else {
+        print!("{}", text(&v));
     }
+    Ok(())
+}
+pub fn text(v: &Value) -> String {
+    let mut out = String::new();
     let rows = v["skills"].as_array().map_or(&[][..], Vec::as_slice);
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let place = |v: &Value| short(Path::new(&text(v)));
@@ -22,7 +27,7 @@ pub fn list(cfg: &Config, json: bool) -> Result<()> {
     for row in rows {
         let folder = format!("{} ({})", place(&row["folder"]), agents(row));
         if folder != last {
-            println!("{folder}");
+            out.push_str(&format!("{folder}\n"));
             last = folder;
         }
         let mut line = format!("  {}", text(&row["name"]));
@@ -36,12 +41,14 @@ pub fn list(cfg: &Config, json: bool) -> Result<()> {
                 text(&row["reason"])
             ));
         }
-        println!("{line}");
+        out.push_str(&format!("{line}\n"));
     }
     if rows.is_empty() {
-        println!("No skills found. Put them into ~/.agents/skills to share them with all agents.");
+        out.push_str(
+            "No skills found. Put them into ~/.agents/skills to share them with all agents.\n",
+        );
     } else {
-        println!("Agents can read skills in the sandbox and cannot change them.");
+        out.push_str("Agents can read skills in the sandbox and cannot change them.\n");
     }
-    Ok(())
+    out
 }

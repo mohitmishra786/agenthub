@@ -12,6 +12,7 @@ members = [
     "crates/hub-web",
     "crates/hub-mcp",
     "crates/hub-hook",
+    "crates/hub-tui",
     "crates/hub-cli",
 ]
 
@@ -43,6 +44,7 @@ hub-ingest = { path = "crates/hub-ingest" }
 hub-trace = { path = "crates/hub-trace" }
 hub-capsule = { path = "crates/hub-capsule" }
 hub-acp = { path = "crates/hub-acp" }
+hub-tui = { path = "crates/hub-tui" }
 hub-mcp = { path = "crates/hub-mcp" }
 hub-hook = { path = "crates/hub-hook" }
 

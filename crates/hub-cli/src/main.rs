@@ -6,6 +6,7 @@ mod init;
 mod launch;
 mod skills;
 mod telemetry;
+mod workspace;
 
 #[path = "../../../benches/suite.rs"]
 mod suite;
@@ -26,7 +27,7 @@ enum Format {
     about = "Runs coding agents in a sandbox, with shared memory and local telemetry.",
     long_about = "Runs coding agents in a sandbox, with shared memory and local telemetry.\n\n\
         ah claude|codex|opencode|gemini [ARGS]  Run an agent, or one from [harnesses] in config.toml.\n\
-        ah                                      Prompt agents and /switch between them.\n\n\
+        ah                                      Open several agents side by side.\n\n\
         Options of an agent follow its name. --auth, --profile, --max-budget-usd, --add-dir,\n\
         --allow-read, --net, --no-sandbox and --capsule belong to ah there too, up to `--`."
 )]
@@ -83,6 +84,8 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         write: Option<std::path::PathBuf>,
     },
+    /// Prompt one agent at a time in a plain line shell and /switch between them.
+    Shell,
     /// Show which accounts the agents use.
     Auth {
         #[command(subcommand)]
@@ -228,6 +231,62 @@ enum TraceCommand {
     },
 }
 
+impl Cli {
+    /// Reads the command line without the name of the program.
+    fn read(name: &'static str, args: Vec<String>) -> Result<Self, clap::Error> {
+        let command = Cli::command().name(name).bin_name(name);
+        Cli::from_arg_matches(&command.try_get_matches_from(args)?)
+    }
+    /// Checks the values that clap cannot.
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_budget_usd.is_none_or(|v| v.is_finite() && v > 0.0),
+            "--max-budget-usd has to be positive"
+        );
+        anyhow::ensure!(
+            self.sandbox
+                .as_deref()
+                .is_none_or(|image| !image.trim().is_empty() && !image.starts_with('-')),
+            "invalid sandbox image"
+        );
+        Ok(())
+    }
+    /// Adds the options for agents to the settings.
+    fn apply(&self, cfg: &mut Config) -> anyhow::Result<()> {
+        cfg.clone_workspace |= self.clone_workspace;
+        cfg.unconfined |= self.no_sandbox;
+        if self.sandbox.is_some() {
+            cfg.sandbox.clone_from(&self.sandbox);
+        }
+        if let Some(mode) = &self.auth {
+            cfg.choice.mode = Some(hub_schema::AuthMode::parse(mode)?);
+        }
+        if self.max_budget_usd.is_some() {
+            cfg.choice.max_budget_usd = self.max_budget_usd;
+        }
+        match &self.profile {
+            Some(name) if matches!(name.as_str(), "workspace" | "build") => {
+                cfg.harness_profile.clone_from(name)
+            }
+            Some(name) => cfg.choice.profile = Some(name.clone()),
+            None => {}
+        }
+        for dir in &self.add_dir {
+            cfg.add_dirs.push(std::path::absolute(dir)?);
+        }
+        for path in &self.allow_read {
+            cfg.harness_read.push(std::path::absolute(path)?);
+        }
+        if let Some(net) = &self.net {
+            if cfg.sandbox.is_some() {
+                cfg.sandbox_network.clone_from(net);
+            } else {
+                cfg.harness_network = Some(net.clone());
+            }
+        }
+        Ok(())
+    }
+}
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -348,21 +407,15 @@ fn main() -> anyhow::Result<ExitCode> {
         _ => "hub",
     };
     let (own, agent) = launch::split(args)?;
-    let matches = Cli::command()
-        .name(name)
-        .bin_name(name)
-        .get_matches_from(own);
-    let cli = Cli::from_arg_matches(&matches)
-        .map_err(|e| e.exit())
-        .unwrap();
-    let cmd = cli.command;
+    let mut cli = Cli::read(name, own).unwrap_or_else(|e| e.exit());
+    let cmd = cli.command.take();
     if matches!(cmd, Some(Command::Daemon { quiet: true, .. })) {
         let sink = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
         rustix::stdio::dup2_stderr(&sink)?;
         rustix::stdio::dup2_stdout(&sink)?;
     }
-    let workload = matches!(cmd, None | Some(Command::Attach { .. } | Command::Mcp));
-    let starts = matches!(cmd, None | Some(Command::Attach { .. }));
+    let starts = matches!(cmd, None | Some(Command::Attach { .. } | Command::Shell));
+    let workload = starts || matches!(cmd, Some(Command::Mcp));
     if starts {
         launch::outermost()?;
     }
@@ -383,53 +436,16 @@ fn main() -> anyhow::Result<ExitCode> {
         cli.capsule.is_none() || agent.is_some(),
         "--capsule needs an agent, as in `ah codex --capsule ID`"
     );
-    anyhow::ensure!(
-        cli.max_budget_usd.is_none_or(|v| v.is_finite() && v > 0.0),
-        "--max-budget-usd has to be positive"
-    );
-    anyhow::ensure!(
-        cli.sandbox
-            .as_deref()
-            .is_none_or(|image| !image.trim().is_empty() && !image.starts_with('-')),
-        "invalid sandbox image"
-    );
-    let auth = cli.auth.clone();
+    cli.check()?;
     let configured = || -> anyhow::Result<Config> {
         let mut cfg = Config::load()?;
-        cfg.clone_workspace = cli.clone_workspace;
-        cfg.sandbox = cli.sandbox;
-        cfg.unconfined = cli.no_sandbox;
-        cfg.choice.mode = cli
-            .auth
-            .as_deref()
-            .map(hub_schema::AuthMode::parse)
-            .transpose()?;
-        cfg.choice.max_budget_usd = cli.max_budget_usd;
-        match cli.profile {
-            Some(name) if matches!(name.as_str(), "workspace" | "build") => {
-                cfg.harness_profile = name
-            }
-            name => cfg.choice.profile = name,
-        }
-        for dir in &cli.add_dir {
-            cfg.add_dirs.push(std::path::absolute(dir)?);
-        }
-        for path in &cli.allow_read {
-            cfg.harness_read.push(std::path::absolute(path)?);
-        }
+        cli.apply(&mut cfg)?;
         if let Some(depth) = std::env::var_os("AGENTHUB_DELEGATE_DEPTH") {
             // A value that nobody can read stops delegation instead of allowing it.
             cfg.depth = depth
                 .to_str()
                 .and_then(|d| d.parse().ok())
                 .unwrap_or(u32::MAX);
-        }
-        if let Some(net) = cli.net {
-            if cfg.sandbox.is_some() {
-                cfg.sandbox_network = net;
-            } else {
-                cfg.harness_network = Some(net);
-            }
         }
         Ok(cfg)
     };
@@ -439,10 +455,9 @@ fn main() -> anyhow::Result<ExitCode> {
         hub_acp::relay::splice(socket)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if matches!(
-        cmd,
-        None | Some(Command::Daemon { .. } | Command::Attach { .. } | Command::Mcp)
-    ) {
+    let interactive = cmd.is_none() && agent.is_none() && workspace::possible();
+    // The workspace does this after it has drawn its first frame.
+    if !interactive && (workload || matches!(cmd, Some(Command::Daemon { .. }))) {
         hub_capsule::lease::recover(&Config::location()?)?;
     }
     tracing::debug!(
@@ -492,19 +507,19 @@ fn main() -> anyhow::Result<ExitCode> {
             json,
         }) => {
             let cfg = Config::load()?;
-            let auth = auth.map(|a| hub_schema::AuthMode::parse(&a)).transpose()?;
+            let auth = cli.auth.as_deref().map(hub_schema::AuthMode::parse);
             let report = telemetry::report(
                 &cfg,
                 &telemetry::Filter {
                     days,
                     harness,
-                    auth,
+                    auth: auth.transpose()?,
                 },
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                telemetry::print(&report);
+                print!("{}", telemetry::text(&report));
             }
         }
         Some(Command::Trace {
@@ -555,14 +570,18 @@ fn main() -> anyhow::Result<ExitCode> {
         Some(Command::Skills {
             command: SkillsCommand::List { json },
         }) => skills::list(&Config::load()?, json)?,
+        Some(Command::Shell) => runtime()?.block_on(hub_acp::shell(configured()?))?,
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(configured()?))?,
         None => {
-            let (cfg, capsule) = (configured()?, cli.capsule);
-            let Some(agent) = agent else {
-                runtime()?.block_on(hub_acp::shell(cfg))?;
-                return Ok(ExitCode::SUCCESS);
-            };
-            return runtime()?.block_on(launch::run(&cfg, agent, capsule.as_deref(), false));
+            let cfg = configured()?;
+            match agent {
+                Some(agent) => {
+                    let capsule = cli.capsule.as_deref();
+                    return runtime()?.block_on(launch::run(&cfg, agent, capsule, false));
+                }
+                None if interactive => workspace::run(cfg, name)?,
+                None => runtime()?.block_on(hub_acp::shell(cfg))?,
+            }
         }
         Some(Command::Setup { name, binary }) => hub_web::chrome::install(&name, &binary)?,
         Some(Command::Bench {

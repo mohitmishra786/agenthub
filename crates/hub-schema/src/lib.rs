@@ -196,6 +196,47 @@ impl Default for Skills {
     }
 }
 
+/// The terminal workspace that `ah` opens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Workspace {
+    /// Key that opens the menu, as `ctrl+` and a character.
+    pub prefix: String,
+    /// Clicks select a pane and the wheel scrolls it.
+    pub mouse: bool,
+    /// Lines that every pane keeps above the screen.
+    pub scrollback: u32,
+    /// Put a new agent next to the others while there is room.
+    pub auto_split: bool,
+}
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            prefix: r"ctrl+\".into(),
+            mouse: true,
+            scrollback: 500,
+            auto_split: true,
+        }
+    }
+}
+impl Workspace {
+    /// The control character of the prefix key.
+    pub fn prefix_byte(&self) -> Result<u8> {
+        let name = self.prefix.to_lowercase();
+        let key = name.strip_prefix("ctrl+").and_then(|k| match k {
+            "space" => Some(b'@'),
+            _ => k.bytes().next().filter(|_| k.len() == 1),
+        });
+        key.filter(|k| matches!(k, b'a'..=b'z' | b'@' | b'\\' | b']' | b'^' | b'_'))
+            .map(|k| k & 0x1f)
+            // Tab, Enter and the line feed have to stay keys.
+            .filter(|k| !matches!(k, 9 | 10 | 13))
+            .with_context(|| {
+                r"workspace.prefix has to be ctrl+ and a letter or one of \ ] ^ _ space, but not i, j or m"
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -245,6 +286,7 @@ pub struct Config {
     pub harnesses: BTreeMap<String, auth::CustomHarness>,
     pub presets: BTreeMap<String, auth::Preset>,
     pub skills: Skills,
+    pub workspace: Workspace,
     /// Agents that may run at the same time.
     pub max_agents: u32,
     /// How deep delegated agents may delegate again.
@@ -300,6 +342,7 @@ impl Default for Config {
             harnesses: BTreeMap::new(),
             presets: BTreeMap::new(),
             skills: Skills::default(),
+            workspace: Workspace::default(),
             max_agents: 3,
             max_delegate_depth: 1,
             logs: Logs::default(),
@@ -397,6 +440,11 @@ impl Config {
             (1..=16).contains(&cfg.max_agents),
             "max_agents must be between 1 and 16"
         );
+        ensure!(
+            cfg.workspace.scrollback <= 100_000,
+            "workspace.scrollback must be at most 100000 lines"
+        );
+        cfg.workspace.prefix_byte()?;
         cfg.check_accounts()?;
         Ok(cfg)
     }
@@ -430,6 +478,31 @@ pub(crate) fn keychain(_: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prefix_keys() {
+        let of = |prefix: &str| {
+            Workspace {
+                prefix: prefix.into(),
+                ..Default::default()
+            }
+            .prefix_byte()
+            .ok()
+        };
+        assert_eq!(Workspace::default().prefix_byte().unwrap(), 0x1c);
+        for (name, byte) in [
+            ("ctrl+a", 1),
+            ("Ctrl+B", 2),
+            ("ctrl+space", 0),
+            ("ctrl+]", 29),
+        ] {
+            assert_eq!(of(name), Some(byte), "{name}");
+        }
+        for name in [
+            "", "a", "ctrl+", "ctrl+ab", "ctrl+m", "ctrl+i", "alt+a", "ctrl+[",
+        ] {
+            assert_eq!(of(name), None, "{name}");
+        }
+    }
     #[test]
     fn root_span_round_trips_without_parent_or_blob() {
         let span = TelemetrySpan {

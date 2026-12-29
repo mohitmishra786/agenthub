@@ -36,12 +36,14 @@ hub-redact.workspace = true
 hub-schema.workspace = true
 hub-store.workspace = true
 hub-trace.workspace = true
+hub-tui.workspace = true
 tracing.workspace = true
 
 [features]
 wreq-impersonate = ["hub-web/wreq-impersonate"]
 
 [dev-dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
 nix = { version="0.31", features=["term","signal"] }
 rustix = { version = "1", features = ["termios"] }
 toml.workspace = true

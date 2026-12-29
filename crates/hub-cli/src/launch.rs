@@ -91,12 +91,15 @@ pub fn outermost() -> Result<()> {
     );
     Ok(())
 }
-/// The prompt that makes an agent continue from a capsule.
-fn handoff(cfg: &Config, h: &Harness, id: &str, args: &mut Vec<String>) -> Result<()> {
-    hub_capsule::read(&hub_store::Store::open(&cfg.home)?, id)?;
-    let text = format!(
+pub fn handoff_prompt(id: &str) -> String {
+    format!(
         "Read the handoff capsule {id} with the capsule_read tool of agenthub and continue its goal."
-    );
+    )
+}
+/// Adds the prompt that makes an agent continue from a capsule.
+pub fn handoff(cfg: &Config, h: &Harness, id: &str, args: &mut Vec<String>) -> Result<()> {
+    hub_capsule::read(&hub_store::Store::open(&cfg.home)?, id)?;
+    let text = handoff_prompt(id);
     match h.kind {
         Some(HarnessKind::ClaudeCode | HarnessKind::Codex) => args.push(text),
         Some(HarnessKind::GeminiCli) => args.extend(["-i".into(), text]),
@@ -138,8 +141,13 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
     let v = accounts::status(cfg, project, true);
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
-        return Ok(());
+    } else {
+        print!("{}", accounts_text(&v));
     }
+    Ok(())
+}
+pub fn accounts_text(v: &serde_json::Value) -> String {
+    let mut out = String::new();
     let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
     for h in v["harnesses"].as_array().into_iter().flatten() {
         let account = match text(&h["profile"]).filter(|p| p != "subscription") {
@@ -152,15 +160,18 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
             (true, Some(login)) => format!(", {login}"),
             (true, None) => String::new(),
         };
-        println!(
-            "{:<10} {account}{login}",
+        out.push_str(&format!(
+            "{:<10} {account}{login}\n",
             text(&h["harness"]).unwrap_or_default()
-        );
+        ));
         for note in h["warnings"].as_array().into_iter().flatten() {
-            println!("           warning: {}", text(note).unwrap_or_default());
+            out.push_str(&format!(
+                "           warning: {}\n",
+                text(note).unwrap_or_default()
+            ));
         }
         if let Some(error) = text(&h["error"]) {
-            println!("           error: {error}");
+            out.push_str(&format!("           error: {error}\n"));
         }
     }
     for p in v["profiles"].as_array().into_iter().flatten() {
@@ -169,13 +180,13 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
             Some(false) => ", not set",
             None => "",
         };
-        println!(
-            "profile {} takes its key from the {}{state}",
+        out.push_str(&format!(
+            "profile {} takes its key from the {}{state}\n",
             text(&p["name"]).unwrap_or_default(),
             text(&p["key_from"])
                 .unwrap_or_default()
                 .trim_start_matches("the "),
-        );
+        ));
     }
     let removed: Vec<_> = v["removed_variables"]
         .as_array()
@@ -184,12 +195,12 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
         .filter_map(|n| n.as_str())
         .collect();
     if !removed.is_empty() {
-        println!(
-            "Agents do not inherit {} from this shell unless their account needs it.",
+        out.push_str(&format!(
+            "Agents do not inherit {} from this shell unless their account needs it.\n",
             removed.join(", ")
-        );
+        ));
     }
-    Ok(())
+    out
 }
 
 #[cfg(test)]

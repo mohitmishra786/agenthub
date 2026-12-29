@@ -238,16 +238,27 @@ fn login(kind: HarnessKind) -> Option<String> {
 pub fn installed(program: &str) -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|d| d.join(program).is_file())
 }
+/// Everything that `ah` can start.
+fn names(cfg: &Config) -> impl Iterator<Item = String> {
+    KINDS
+        .iter()
+        .map(|k| k.name().to_owned())
+        .chain([hub_schema::auth::ANTIGRAVITY.to_owned()])
+        .chain(cfg.harnesses.keys().cloned())
+}
+/// Every harness and whether its program is there.
+pub fn available(cfg: &Config) -> Vec<(String, bool)> {
+    let present = |name: &str| {
+        let program = Harness::resolve(cfg, name).and_then(|h| vendor::program(cfg, &h));
+        program.is_ok_and(|p| p.first().is_some_and(|p| installed(p)))
+    };
+    names(cfg).map(|n| (n.clone(), present(&n))).collect()
+}
 /// The account of every harness, for people and programs. `probe` also asks the
 /// installed command lines whether they are signed in.
 pub fn status(cfg: &Config, project: &Path, probe: bool) -> Value {
     let mut rows = vec![];
-    let names = KINDS
-        .iter()
-        .map(|k| k.name().to_owned())
-        .chain([hub_schema::auth::ANTIGRAVITY.to_owned()])
-        .chain(cfg.harnesses.keys().cloned());
-    for name in names {
+    for name in names(cfg) {
         let Ok(h) = Harness::resolve(cfg, &name) else {
             continue;
         };

@@ -20,15 +20,15 @@ use memcage_watchdog::{
     engine::{Cause, EngineConfig},
     supervisor::{Collector, EndReason, Outcome, Supervisor, SupervisorConfig, SystemCollector},
 };
-use nix::libc::SIGTERM;
+use nix::libc::{SIGCONT, SIGTERM};
 use std::{
     fmt,
     os::fd::OwnedFd,
     path::Path,
     process::{Command, ExitStatus, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc, OnceLock,
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread,
@@ -136,6 +136,8 @@ pub struct Job {
     pub budget: MemoryBudget,
     pub label: String,
     pub watch: Option<Watch>,
+    /// Shows what the watchdog measures.
+    pub meter: Arc<Meter>,
     pub(crate) resources: crate::isolation::Resources,
     /// Skills that the policy protects.
     pub(crate) skills: Vec<std::path::PathBuf>,
@@ -154,6 +156,7 @@ impl Job {
             budget,
             label: label.into(),
             watch: None,
+            meter: Default::default(),
             resources: Default::default(),
             skills: vec![],
             workdir: std::env::current_dir()?,
@@ -199,6 +202,7 @@ impl Job {
         let mut store = registry()?;
         let hub = Store::open(&cfg.home)?;
         let (mut helper, pending) = self.hold()?;
+        let terminal = matches!(streams, Streams::Terminal(_));
         let mut group = match streams {
             Streams::Pipes => {
                 helper.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -247,7 +251,13 @@ impl Job {
                 .map(|pipe| pipe::Receiver::from_owned_fd(pipe.into()))
                 .transpose()?;
             let notices = Arc::new(Notices::default());
-            let supervisor = supervise(group, budget, watch.clone(), notices.clone())?;
+            let supervisor = supervise(
+                group,
+                budget,
+                watch.clone(),
+                notices.clone(),
+                self.meter.clone(),
+            )?;
             let signal = supervisor.stop_handle();
             let stop = Stop(Arc::new(move || signal.stop(SIGTERM)));
             if let Some(w) = &watch {
@@ -265,7 +275,15 @@ impl Job {
             let worker = thread::Builder::new()
                 .name("hub-supervisor".into())
                 .spawn(move || {
-                    let outcome = supervisor.run(&mut running, &mut |_, _| Ok(()));
+                    let outcome = supervisor.run(&mut running, &mut |group, _| {
+                        // No shell could wake an agent that was suspended on a
+                        // terminal of its own, such as by Ctrl+Z.
+                        if terminal {
+                            group.signal(SIGCONT)
+                        } else {
+                            Ok(())
+                        }
+                    });
                     let capsule = watch.and_then(|w| w.settle(CAPSULE_TIMEOUT));
                     if running.get(&key).is_ok_and(|v| v.is_none())
                         && let Err(e) = forget(&home, &key)
@@ -492,7 +510,9 @@ pub(crate) fn slot(cfg: &Config) -> Result<std::fs::File> {
 }
 /// Says so when the machine is short of memory before another agent starts.
 pub(crate) fn warn_about_memory(cfg: &Config) {
-    if let Ok(level @ (PressureLevel::Warning | PressureLevel::Critical)) = Sensors.pressure() {
+    if let Ok(level @ (PressureLevel::Warning | PressureLevel::Critical)) =
+        Sensors::default().pressure()
+    {
         let level = if level == PressureLevel::Critical {
             "critical"
         } else {
@@ -606,6 +626,7 @@ fn supervise(
     budget: MemoryBudget,
     watch: Option<Watch>,
     notices: Arc<Notices>,
+    meter: Arc<Meter>,
 ) -> Result<Supervisor<Sensors>> {
     let config = SupervisorConfig {
         engine: EngineConfig {
@@ -620,21 +641,83 @@ fn supervise(
         ..Default::default()
     };
     let callback = Arc::new(Counter { notices, watch });
-    Ok(Supervisor::new(group, budget, config, Sensors, callback)?.with_idle_warning(IDLE_WARNING))
+    let sensors = Sensors { meter };
+    Ok(Supervisor::new(group, budget, config, sensors, callback)?.with_idle_warning(IDLE_WARNING))
+}
+
+/// The last measurements of the watchdog, for a display that has no timer of its own.
+#[derive(Default)]
+pub struct Meter {
+    footprint_mb: AtomicU64,
+    /// Zero for normal, one for elevated and two for critical.
+    pressure: AtomicU8,
+    changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+impl Meter {
+    /// Footprint of the whole process group.
+    pub fn footprint_mb(&self) -> u64 {
+        self.footprint_mb.load(Relaxed)
+    }
+    /// Pressure of the system.
+    pub fn pressure(&self) -> PressureLevel {
+        match self.pressure.load(Relaxed) {
+            0 => PressureLevel::Normal,
+            1 => PressureLevel::Warning,
+            _ => PressureLevel::Critical,
+        }
+    }
+    /// Calls `f` after changes that are worth showing.
+    pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.changed.set(Box::new(f));
+    }
+    fn weigh(&self, mb: u64) {
+        // Every agent allocates a little all the time.
+        if self.footprint_mb().abs_diff(mb) >= 5 {
+            self.footprint_mb.store(mb, Relaxed);
+            self.notify();
+        }
+    }
+    fn press(&self, level: PressureLevel) {
+        let level = match level {
+            PressureLevel::Normal => 0,
+            PressureLevel::Warning => 1,
+            _ => 2,
+        };
+        if self.pressure.swap(level, Relaxed) != level {
+            self.notify();
+        }
+    }
+    fn notify(&self) {
+        if let Some(f) = self.changed.get() {
+            f();
+        }
+    }
 }
 
 /// Measures the running system. memcage cannot do that on Linux, where only the end
 /// of the command, the idle TTL and requests to stop are supervised.
-struct Sensors;
+#[derive(Default)]
+struct Sensors {
+    meter: Arc<Meter>,
+}
 impl Collector for Sensors {
     fn footprint_bytes(&mut self, members: &[ProcessId]) -> memcage_core::Result<u64> {
-        if cfg!(target_os = "macos") {
-            SystemCollector.footprint_bytes(members)
+        let bytes = if cfg!(target_os = "macos") {
+            SystemCollector.footprint_bytes(members)?
         } else {
-            Ok(0)
-        }
+            0
+        };
+        self.meter.weigh(bytes >> 20);
+        Ok(bytes)
     }
     fn pressure(&mut self) -> memcage_core::Result<PressureLevel> {
+        let level = Self::level()?;
+        self.meter.press(level);
+        Ok(level)
+    }
+}
+impl Sensors {
+    fn level() -> memcage_core::Result<PressureLevel> {
         // Tests must not depend on how busy the machine is. The variable names a
         // file, so that a test can change the level. Release builds ignore it.
         #[cfg(debug_assertions)]

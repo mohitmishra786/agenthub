@@ -347,11 +347,17 @@ fn otlp(db: &Store, since: i64) -> Result<Value> {
     )?)
 }
 
-/// Prints the report as aligned tables.
-pub fn print(v: &Value) {
-    println!("Last {} days, {} sessions", v["days"], v["sessions"]);
+/// The report as aligned tables.
+pub fn text(v: &Value) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Last {} days, {} sessions\n",
+        v["days"], v["sessions"]
+    ));
     if v["sessions"] == 0 {
-        println!("Nothing was recorded. `ah trace rebuild --days N` reads the logs of the agents.");
+        out.push_str(
+            "Nothing was recorded. `ah trace rebuild --days N` reads the logs of the agents.\n",
+        );
     }
     let tokens = [
         ("requests", "requests"),
@@ -375,16 +381,19 @@ pub fn print(v: &Value) {
     ];
     let columns = |parts: &[&[(&'static str, &'static str)]]| parts.concat();
     table(
+        &mut out,
         "Models",
         &v["models"],
         &columns(&[&account, &[("model", "model")], &tokens]),
     );
     table(
+        &mut out,
         "Tools",
         &v["tools"],
         &columns(&[&account, &[("tool", "tool")], &calls]),
     );
     table(
+        &mut out,
         "Memory of supervised programs",
         &v["memory"],
         &columns(&[
@@ -413,11 +422,13 @@ pub fn print(v: &Value) {
         ("Delegations", "delegations", "mode"),
     ] {
         table(
+            &mut out,
             title,
             &v[key],
             &columns(&[&[("name", "name"), (detail, detail)], &calls]),
         );
     }
+    out
 }
 /// Lists handoff capsules.
 pub fn capsules(all: &[Value]) {
@@ -444,7 +455,7 @@ pub fn capsules(all: &[Value]) {
         );
     }
 }
-fn table(title: &str, rows: &Value, columns: &[(&str, &str)]) {
+fn table(out: &mut String, title: &str, rows: &Value, columns: &[(&str, &str)]) {
     const LIMIT: usize = 25;
     let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {
         return;
@@ -462,7 +473,7 @@ fn table(title: &str, rows: &Value, columns: &[(&str, &str)]) {
         Value::Bool(true) => "yes".into(),
         other => other.to_string(),
     };
-    println!("\n{title}");
+    out.push_str(&format!("\n{title}\n"));
     let shown = &rows[..rows.len().min(LIMIT)];
     let mut lines = vec![String::new(); shown.len() + 1];
     for (name, key) in columns {
@@ -486,10 +497,10 @@ fn table(title: &str, rows: &Value, columns: &[(&str, &str)]) {
         }
     }
     for line in lines {
-        println!("  {}", line.trim_end());
+        out.push_str(&format!("  {}\n", line.trim_end()));
     }
     if rows.len() > LIMIT {
-        println!("  and {} more with --json", rows.len() - LIMIT);
+        out.push_str(&format!("  and {} more with --json\n", rows.len() - LIMIT));
     }
 }
 

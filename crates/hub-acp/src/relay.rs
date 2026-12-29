@@ -46,7 +46,8 @@ type Answer = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 /// Serves connections. The MCP server is in a crate that depends on this one.
 pub static SERVER: OnceLock<fn(Config, Call, UnixStream) -> Answer> = OnceLock::new();
 
-pub(crate) struct Relay {
+/// One end of the way, for the agents that know its address.
+pub struct Relay {
     pub address: String,
     _dir: tempfile::TempDir,
     task: JoinHandle<()>,

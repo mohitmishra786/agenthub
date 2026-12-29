@@ -7,7 +7,7 @@ pub mod skills;
 mod watch;
 use anyhow::{Result, ensure};
 use hub_redact::scrub;
-use hub_schema::{HandoffCapsule, now};
+use hub_schema::{HandoffCapsule, HarnessKind, now};
 use hub_store::{
     Store,
     rusqlite::{OptionalExtension, params},
@@ -96,6 +96,17 @@ pub fn read(s: &Store, id: &str) -> Result<HandoffCapsule> {
         "unknown capsule"
     );
     Ok(serde_json::from_slice(&s.get(id)?)?)
+}
+/// The session that a harness worked on in a folder since some moment.
+pub fn latest(s: &Store, kind: HarnessKind, dir: &Path, since: i64) -> Result<Option<String>> {
+    Ok(s.db
+        .query_row(
+            "SELECT records.session FROM records JOIN session_info USING(session)
+             WHERE records.origin=? AND project=? AND ts>=? ORDER BY records.id DESC LIMIT 1",
+            params![kind.name(), hub_trace::repo(dir), since],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 pub fn snapshot(
     s: &Store,
