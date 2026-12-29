@@ -1,6 +1,6 @@
 //! memcage owns process identity, signalling and reaping. The hub table only
 //! interlocks with log pruning, never authorizes termination.
-use crate::Watch;
+use crate::{Watch, denials};
 use anyhow::{Context, Result, ensure};
 use hub_schema::{Config, now};
 use hub_store::{Store, rusqlite::params};
@@ -26,9 +26,9 @@ use std::{
     os::fd::OwnedFd,
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::unix::pipe, sync::oneshot};
 
@@ -94,7 +94,8 @@ pub(crate) fn test_stop() -> (Stop, std::sync::mpsc::Receiver<()>) {
 
 /// Streams of a new command.
 enum Streams {
-    /// Pipes to the hub. Errors go where those of the hub go.
+    /// Pipes to the hub. Errors go where those of the hub go, and the last ones of an
+    /// agent are kept for its report.
     Pipes,
     /// A session of its own on this terminal.
     Terminal(OwnedFd),
@@ -112,6 +113,8 @@ pub struct Job {
     pub watch: Option<Watch>,
     pub(crate) resources: crate::isolation::Resources,
     pub workdir: std::path::PathBuf,
+    /// Folder that the command may change, around `workdir`.
+    pub project: std::path::PathBuf,
 }
 impl Job {
     pub fn new(command: Command, label: &str, budget: MemoryBudget) -> Result<Self> {
@@ -124,6 +127,7 @@ impl Job {
             watch: None,
             resources: Default::default(),
             workdir: std::env::current_dir()?,
+            project: std::env::current_dir()?,
         })
     }
     pub fn piped(self, cfg: &Config) -> Result<Lease> {
@@ -167,6 +171,9 @@ impl Job {
         let mut group = match streams {
             Streams::Pipes => {
                 helper.stdin(Stdio::piped()).stdout(Stdio::piped());
+                if self.watch.is_some() {
+                    helper.stderr(Stdio::piped());
+                }
                 Group::spawn_as(self.id, &mut helper, DEFAULT_GRACE)?
             }
             Streams::Terminal(terminal) => {
@@ -174,6 +181,7 @@ impl Job {
             }
         };
         let stdio = group.take_stdio();
+        let errors = stdio.stderr.map(tail);
         let handle = group.handle().clone();
         let id = handle.lease_id.clone();
         store.upsert(&LeaseRecord {
@@ -187,6 +195,9 @@ impl Job {
             created_at: now() as u64,
         })?;
         let watch = self.watch;
+        let confined = !self.policy.is_empty() && watch.is_some();
+        let program = self.command.get_program().to_string_lossy().into_owned();
+        let started = Instant::now();
         let result = (|| -> Result<Lease> {
             hub.db.execute(
                 "INSERT INTO leases(id,pid,pgid,session) VALUES(?,?,?,?)",
@@ -226,7 +237,21 @@ impl Job {
                         eprintln!("lease metadata cleanup failed: {e}");
                     }
                     let failure = launch.join().ok().and_then(Result::err);
-                    let _ = tx.send(finish(label, outcome, failure, capsule));
+                    let mut ended = finish(label, &program, outcome, failure, capsule);
+                    if let Ok(ended) = &mut ended
+                        && ended.end == LeaseEnd::Exited
+                        && !ended.status.success()
+                    {
+                        // Whoever holds the pipe may outlive the agent.
+                        ended.errors = errors
+                            .and_then(|e| e.recv_timeout(Duration::from_millis(500)).ok())
+                            .unwrap_or_default();
+                        // Interrupted agents have no other cause.
+                        if confined && !matches!(ended.status.code(), Some(130 | 143) | None) {
+                            ended.hints = denials::explain(&key, started.elapsed().as_secs() + 2);
+                        }
+                    }
+                    let _ = tx.send(ended);
                 })?;
             Ok(Lease {
                 handle,
@@ -255,6 +280,10 @@ pub struct Ended {
     pub end: LeaseEnd,
     /// Capsule that was saved because of the end.
     pub capsule: Option<String>,
+    /// The last lines that a failed agent wrote to its error output, if that was a pipe.
+    pub errors: String,
+    /// What the sandbox denied to an agent that failed.
+    pub hints: Vec<String>,
 }
 impl Ended {
     /// Fails with the reason unless the command itself reported success.
@@ -282,6 +311,9 @@ impl fmt::Display for Ended {
         if let Some(id) = &self.capsule {
             write!(f, ". Handoff capsule: {id}")?;
         }
+        for hint in &self.hints {
+            write!(f, "\n  {hint}")?;
+        }
         Ok(())
     }
 }
@@ -298,8 +330,49 @@ pub(crate) fn explain(end: LeaseEnd) -> String {
         _ => "it could not be supervised any longer".into(),
     }
 }
+/// Passes errors on and returns the last of them at the end.
+fn tail(mut pipe: std::process::ChildStderr) -> mpsc::Receiver<String> {
+    const KEEP: usize = 2048;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut buffer, mut last) = ([0; 4096], Vec::new());
+        while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+            let _ = std::io::stderr().write_all(&buffer[..n]);
+            last.extend_from_slice(&buffer[..n]);
+            let excess = last.len().saturating_sub(KEEP);
+            last.drain(..excess);
+        }
+        let _ = tx.send(String::from_utf8_lossy(&last).trim().to_owned());
+    });
+    rx
+}
+/// What to do about a command that could not even start.
+fn advice(program: &str, error: &LaunchError) -> Option<String> {
+    let kind = match error {
+        LaunchError::Execute(e) => e.kind(),
+        LaunchError::Policy(_) => {
+            return Some(
+                "the kernel rejected its sandbox policy. Check the paths in [presets]".into(),
+            );
+        }
+        _ => return None,
+    };
+    Some(match kind {
+        std::io::ErrorKind::NotFound => {
+            format!(
+                "`{program}` or the interpreter in its first line is missing. Install it and check PATH"
+            )
+        }
+        std::io::ErrorKind::PermissionDenied => format!(
+            "`{program}` is not executable, or the sandbox does not let it run. Allow its folder with --allow-read, or try --no-sandbox"
+        ),
+        _ => return None,
+    })
+}
 fn finish(
     label: String,
+    program: &str,
     outcome: memcage_core::Result<Outcome>,
     failure: Option<LaunchError>,
     capsule: Option<String>,
@@ -323,14 +396,58 @@ fn finish(
         && end == LeaseEnd::Exited
         && status.code() == Some(error.exit_code().into())
     {
-        return Err(anyhow::Error::new(error).context(format!("{label} did not start")));
+        let advice = advice(program, &error);
+        let error = anyhow::Error::new(error);
+        return Err(match advice {
+            Some(advice) => error.context(format!("{label} did not start: {advice}")),
+            None => error.context(format!("{label} did not start")),
+        });
     }
     Ok(Ended {
         label,
         status,
         end,
         capsule,
+        errors: String::new(),
+        hints: vec![],
     })
+}
+/// Reserves the right to run one more agent. It ends with the returned file.
+pub(crate) fn slot(cfg: &Config) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = cfg.home.join("agents");
+    hub_schema::private_dir(&dir)?;
+    for n in 0..cfg.max_agents {
+        let file = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(format!("slot-{n}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!(
+        "{0} agents are running already, which is the limit (max_agents = {0} in config.toml). End one first",
+        cfg.max_agents
+    )
+}
+/// Says so when the machine is short of memory before another agent starts.
+pub(crate) fn warn_about_memory(cfg: &Config) {
+    if let Ok(level @ (PressureLevel::Warning | PressureLevel::Critical)) = Sensors.pressure() {
+        let level = if level == PressureLevel::Critical {
+            "critical"
+        } else {
+            "high"
+        };
+        eprintln!(
+            "warning: the memory pressure of this Mac is {level}. The agent may use up to {} MB and is ended if the pressure becomes critical",
+            cfg.harness_mb
+        );
+    }
 }
 fn forget(home: &Path, id: &str) -> Result<()> {
     Store::open(home)?

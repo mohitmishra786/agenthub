@@ -16,6 +16,39 @@ fn run(root: &Path, bin: &str, args: &[&str]) -> Result<String> {
     ensure!(out.status.success(), "{bin} could not read workspace state");
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
+/// Runs Git in a repository whose settings may come from an agent. They must not be
+/// able to start programs, because this runs outside the sandbox of the agent.
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let mut all = vec![
+        "-c".to_owned(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+    ];
+    let filters = run(
+        root,
+        "git",
+        &["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+    );
+    for line in filters.unwrap_or_default().lines() {
+        let Some((key, command)) = line.split_once(' ') else {
+            continue;
+        };
+        if command.starts_with("git-lfs ") && !command.contains([';', '&', '|', '$', '`', '\n']) {
+            continue;
+        }
+        let name = key.rsplit_once('.').map_or(key, |(name, _)| name);
+        for (setting, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+            all.extend(["-c".into(), format!("{name}.{setting}={value}")]);
+        }
+    }
+    all.extend(args.iter().map(|a| a.to_string()));
+    run(
+        root,
+        "git",
+        &all.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
 /// Find the main root of the repository around `dir`, or `dir` itself without
 /// one. This runs at every session start, so it starts no Git or jj process.
 pub fn project(dir: &Path) -> PathBuf {
@@ -74,7 +107,7 @@ pub fn revision(root: &Path) -> Result<String> {
     {
         return Ok(id.trim().to_owned());
     }
-    Ok(run(root, "git", &["rev-parse", "HEAD"])?.trim().into())
+    Ok(git(root, &["rev-parse", "HEAD"])?.trim().into())
 }
 pub fn diff(root: &Path) -> Result<String> {
     if root.join(".jj").is_dir()
@@ -82,10 +115,17 @@ pub fn diff(root: &Path) -> Result<String> {
     {
         return Ok(clean(&out));
     }
-    Ok(clean(&run(
+    Ok(clean(&git(
         root,
-        "git",
-        &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            // Looking into them would use their own settings.
+            "--ignore-submodules=dirty",
+            "HEAD",
+            "--",
+        ],
     )?))
 }
 pub fn init(s: &Store) -> Result<()> {
@@ -146,7 +186,32 @@ pub fn cards(s: &Store, project: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn git(dir: &Path, args: &[&str]) -> Result<()> {
+    #[test]
+    fn settings_of_a_repository_start_no_programs() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let dir = t.path();
+        fs::write(dir.join("a"), "one\n")?;
+        fs::write(dir.join(".gitattributes"), "a filter=evil\n")?;
+        repository(dir, &["init", "-q"])?;
+        repository(dir, &["add", "."])?;
+        repository(dir, &["commit", "-q", "-m", "first"])?;
+        for key in [
+            "filter.evil.clean",
+            "filter.evil.process",
+            "core.fsmonitor",
+            "diff.external",
+        ] {
+            let command = format!("sh -c 'touch {}/ran; cat'", dir.display());
+            repository(dir, &["config", key, &command])?;
+        }
+        repository(dir, &["config", "filter.evil.required", "true"])?;
+        fs::write(dir.join("a"), "two\n")?;
+        assert!(diff(dir)?.contains("+two"));
+        revision(dir)?;
+        assert!(!dir.join("ran").exists());
+        Ok(())
+    }
+    fn repository(dir: &Path, args: &[&str]) -> Result<()> {
         let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
         let out = Command::new("git")
             .args(identity)
@@ -167,9 +232,9 @@ mod tests {
         fs::create_dir_all(&plain)?;
         // Not a repository, so it must not collect the folders below it.
         fs::create_dir(top.join(".git"))?;
-        git(&main, &["init", "-q"])?;
-        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"])?;
-        git(&main, &["worktree", "add", "-q", "../side"])?;
+        repository(&main, &["init", "-q"])?;
+        repository(&main, &["commit", "-q", "--allow-empty", "-m", "first"])?;
+        repository(&main, &["worktree", "add", "-q", "../side"])?;
         let side = top.join("side/nested");
         fs::create_dir(&side)?;
         for dir in [&main, &main.join("src/deep"), &top.join("side"), &side] {
@@ -180,12 +245,12 @@ mod tests {
         assert_ne!(repo(&plain), repo(&top.join("plain")));
 
         // A linked worktree of a bare repository belongs to that repository.
-        git(&top, &["clone", "-q", "--bare", "main", "bare.git"])?;
-        git(&top.join("bare.git"), &["worktree", "add", "-q", "../tree"])?;
+        repository(&top, &["clone", "-q", "--bare", "main", "bare.git"])?;
+        repository(&top.join("bare.git"), &["worktree", "add", "-q", "../tree"])?;
         assert_eq!(project(&top.join("tree")), top.join("bare.git"));
 
         // A submodule is a project. A broken link is not.
-        git(
+        repository(
             &main,
             &[
                 "-c",

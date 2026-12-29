@@ -213,6 +213,29 @@ impl Report {
             );
         }
     }
+    /// Reads settings only. `ah auth status` also asks the vendors' programs.
+    fn accounts(&mut self, cfg: &Config) {
+        let project = env::current_dir().unwrap_or_default();
+        for h in discovery::HARNESSES {
+            let name = format!("auth.{}", h.name());
+            let profile = cfg.auth.default.get(h.name());
+            if let Some(profile) = profile.filter(|p| *p != "subscription") {
+                self.add(&name, "ok", &format!("API key of profile {profile}"), "");
+                continue;
+            }
+            let conflicts = hub_acp::accounts::conflicts(h, &project);
+            if conflicts.is_empty() {
+                self.add(&name, "ok", "Subscription or login of the harness", "");
+            } else {
+                self.add(
+                    &name,
+                    "warning",
+                    &conflicts.join(". "),
+                    "Remove the setting to use the subscription, or choose an account with --profile.",
+                );
+            }
+        }
+    }
     fn port(&mut self, addr: SocketAddr) {
         match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
             Ok(_) => self.add(
@@ -378,6 +401,7 @@ pub fn run(as_json: bool) {
     }
     let cfg = cfg.unwrap_or_default();
     report.tools(&cfg);
+    report.accounts(&cfg);
     report.port(hub_ingest::otlp_address(cfg.otlp_port).into());
     report.runtime();
     if as_json {

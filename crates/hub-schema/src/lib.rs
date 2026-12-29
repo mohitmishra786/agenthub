@@ -1,6 +1,8 @@
 //! Shared data contracts and private configuration storage.
 
 use serde::{Deserialize, Serialize};
+pub mod auth;
+pub use auth::{Account, AuthMode, Choice, Harness};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HarnessKind {
@@ -174,12 +176,40 @@ pub struct Config {
     pub sandbox: Option<String>,
     #[serde(skip)]
     pub mock_browser: bool,
+    /// Run harnesses without Seatbelt.
+    #[serde(skip)]
+    pub unconfined: bool,
+    /// Folders that this run may also change.
+    #[serde(skip)]
+    pub add_dirs: Vec<PathBuf>,
+    /// Account that the command line asks for.
+    #[serde(skip)]
+    pub choice: Choice,
+    /// Number of delegations between this process and the user.
+    #[serde(skip)]
+    pub depth: u32,
+    /// Agents may look at the project and not change it.
+    #[serde(skip)]
+    pub read_only: bool,
+    /// An agent works without a user who could answer its questions.
+    #[serde(skip)]
+    pub unattended: bool,
+    /// Network access of the agent on whose behalf this process acts.
+    #[serde(skip)]
+    pub reach: Option<String>,
     pub harness_profile: String,
     pub harness_network: Option<String>,
     pub browser_network: String,
     pub sandbox_network: String,
     pub harness_read: Vec<PathBuf>,
     pub harness_write: Vec<PathBuf>,
+    pub auth: auth::Auth,
+    pub harnesses: BTreeMap<String, auth::CustomHarness>,
+    pub presets: BTreeMap<String, auth::Preset>,
+    /// Agents that may run at the same time.
+    pub max_agents: u32,
+    /// How deep delegated agents may delegate again.
+    pub max_delegate_depth: u32,
     pub logs: Logs,
     /// Port for telemetry on 127.0.0.1. Zero picks a free one.
     pub otlp_port: u16,
@@ -213,24 +243,36 @@ impl Default for Config {
             clone_workspace: false,
             sandbox: None,
             mock_browser: false,
+            unconfined: false,
+            add_dirs: vec![],
+            choice: Choice::default(),
+            depth: 0,
+            read_only: false,
+            unattended: false,
+            reach: None,
             harness_profile: "workspace".into(),
             harness_network: None,
             browser_network: "localhost".into(),
             sandbox_network: "deny".into(),
             harness_read: vec![],
             harness_write: vec![],
+            auth: auth::Auth::default(),
+            harnesses: BTreeMap::new(),
+            presets: BTreeMap::new(),
+            max_agents: 3,
+            max_delegate_depth: 1,
             logs: Logs::default(),
             otlp_port: 4318,
             prune: false,
             retention_days: None,
             machine_gb: 16,
-            harness_mb: 4096,
+            harness_mb: 3072,
             harness_idle: 600,
             moli_mb: 400,
             moli_idle: 90,
             chrome_mb: 1200,
             chrome_idle: 60,
-            harness: "codex".into(),
+            harness: "claude".into(),
             acp: BTreeMap::new(),
             native: BTreeMap::new(),
             providers: ["exa", "parallel", "brave", "linkup"]
@@ -293,9 +335,15 @@ impl Config {
                 t.insert(key.to_lowercase(), val);
             }
         }
-        let mut cfg: Self = t
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid config field or type"))?;
+        let mut cfg: Self = t.try_into().map_err(|e: toml::de::Error| {
+            // Only this kind of message has names and no values.
+            match e.message().lines().next() {
+                Some(text) if text.starts_with("unknown field") => {
+                    anyhow::anyhow!("invalid config: {text}")
+                }
+                _ => anyhow::anyhow!("invalid config field or type"),
+            }
+        })?;
         cfg.home = home;
         ensure!(
             cfg.timeout_secs > 0
@@ -304,6 +352,11 @@ impl Config {
                 && cfg.moli_idle > 0,
             "timeouts must be positive"
         );
+        ensure!(
+            (1..=16).contains(&cfg.max_agents),
+            "max_agents must be between 1 and 16"
+        );
+        cfg.check_accounts()?;
         Ok(cfg)
     }
     pub fn key(&self, provider: &str) -> Option<String> {
@@ -318,7 +371,7 @@ impl Config {
     }
 }
 #[cfg(target_os = "macos")]
-fn keychain(service: &str) -> Option<String> {
+pub(crate) fn keychain(service: &str) -> Option<String> {
     let output = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-w"])
         .output()
@@ -329,7 +382,7 @@ fn keychain(service: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 #[cfg(not(target_os = "macos"))]
-fn keychain(_: &str) -> Option<String> {
+pub(crate) fn keychain(_: &str) -> Option<String> {
     None
 }
 #[cfg(test)]

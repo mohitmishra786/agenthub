@@ -1,57 +1,103 @@
 //! Supervised ACP sessions. Typed SDK requests travel over leased stdio.
+pub mod accounts;
 pub mod delegate;
+pub mod relay;
+mod vendor;
 use agent_client_protocol::{
     schema::ProtocolVersion,
     v1::schema::{
-        ContentBlock, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest,
+        ContentBlock, EnvVariable, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest,
         PromptRequest, TextContent,
     },
 };
 use anyhow::{Context, Result, ensure};
 use hub_capsule::{
     Retired, Watch,
-    lease::{IDLE_WARNING, Job, Lease},
+    lease::{Ended, IDLE_WARNING, Job, Lease},
+    preset::{self, Launch},
     read, snapshot,
 };
 use hub_redact::clean;
-use hub_schema::{Config, HarnessKind};
+use hub_schema::{Config, Harness, HarnessKind};
 use hub_store::Store;
 use memcage_core::MemoryBudget;
+use relay::Relay;
 use serde_json::{Value, json};
 use std::{io::Write, path::Path, process::Command, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::unix::pipe::Receiver,
     signal::unix::{SignalKind, signal},
     sync::mpsc,
     time::timeout,
 };
+use vendor::Purpose;
 pub const SHELL_DESCRIPTION: &str = "interactive ACP shell";
 
 /// `idle` is the time without CPU activity after which the agent hibernates, or
-/// zero for one that is never idle.
-fn job(cfg: &Config, name: &str, args: &[String], watch: Watch, idle: u64) -> Result<Job> {
-    let mut cmd = Command::new(args.first().context("empty harness command")?);
-    cmd.args(&args[1..]).env_remove("AGENTHUB_CONTROL");
-    if let Some(p) = &cfg.control {
-        cmd.env("AGENTHUB_CONTROL", p);
-    }
-    if let Some(trace) = &cfg.traceparent {
-        cmd.env("TRACEPARENT", trace);
-    }
+/// zero for one that is never idle. The relay has to live as long as the agent.
+fn job(
+    cfg: &Config,
+    h: &Harness,
+    args: Vec<String>,
+    purpose: Purpose,
+    watch: Watch,
+    idle: u64,
+) -> Result<(Job, Option<Relay>)> {
+    ensure!(!args.is_empty(), "empty harness command");
+    let account = cfg.account(h, &cfg.choice)?;
+    let start = vendor::start(cfg, h, &account, args, purpose)?;
+    let mut cmd = Command::new(&start.args[0]);
+    cmd.args(&start.args[1..]);
     let mut job = Job::new(
         cmd,
-        name,
+        &h.name,
         MemoryBudget::with_hard_limit(cfg.harness_mb, idle),
     )?;
-    job.harness(cfg)?;
+    let mut inner = cfg.clone();
+    // The tools of the hub must not be a way around the limits of the agent.
+    if !cfg.unconfined && cfg.sandbox.is_none() {
+        inner.reach = Some(preset::network(cfg, h)?.to_string());
+    }
+    inner.harness.clone_from(&h.name);
+    // A guest has no access to sockets of the host.
+    let relay = match cfg.sandbox {
+        None => Some(Relay::open(&inner)?),
+        Some(_) => None,
+    };
+    let launch = Launch {
+        harness: h,
+        account: &account,
+        relay: relay.as_ref().map(|r| r.address.as_str()),
+    };
+    accounts::warn(
+        cfg,
+        h,
+        account.mode,
+        preset::keychain(cfg, &launch),
+        &job.workdir,
+    );
+    job.harness(cfg, &launch)?;
+    if cfg.sandbox.is_none() {
+        job.command.envs(start.env);
+        if let Some((name, text)) = &start.file {
+            let path = job.private_file("settings.json", text)?;
+            job.command.env(name, path);
+        }
+        if let Some(trace) = &cfg.traceparent {
+            job.command.env("TRACEPARENT", trace);
+        }
+    }
     watch.root(job.workdir.clone());
     job.watch = Some(watch);
-    Ok(job)
+    Ok((job, relay))
 }
 struct Agent {
     watch: Watch,
     lease: Lease,
+    _relay: Option<Relay>,
+    /// Nobody can answer questions, and the sandbox limits what they are about.
+    approve: bool,
     lines: Lines<BufReader<Receiver>>,
     id: u64,
     session: String,
@@ -79,7 +125,17 @@ impl Agent {
             if let Some(method) = msg["method"].as_str() {
                 if !msg["id"].is_null() {
                     let mut reply = if method == "session/request_permission" {
-                        json!({"result":{"outcome":{"outcome":"cancelled"}}})
+                        let once = msg["params"]["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|o| self.approve && o["kind"] == "allow_once");
+                        match once {
+                            Some(o) => {
+                                json!({"result":{"outcome":{"outcome":"selected","optionId":o["optionId"]}}})
+                            }
+                            None => json!({"result":{"outcome":{"outcome":"cancelled"}}}),
+                        }
                     } else {
                         json!({"error":{"code":-32601,"message":"unsupported client request"}})
                     };
@@ -116,12 +172,22 @@ impl Agent {
             Err(_) => anyhow::anyhow!("the agent closed its output"),
         }
     }
-    async fn start(cfg: &Config, h: HarnessKind, args: &[String], watch: Watch) -> Result<Self> {
-        let mut lease = job(cfg, h.name(), args, watch.clone(), cfg.harness_idle)?.piped(cfg)?;
+    async fn start(cfg: &Config, h: &Harness, args: Vec<String>, watch: Watch) -> Result<Self> {
+        let (job, relay) = job(
+            cfg,
+            h,
+            args,
+            Purpose::Protocol,
+            watch.clone(),
+            cfg.harness_idle,
+        )?;
+        let mut lease = job.piped(cfg)?;
         let lines = BufReader::new(lease.stdout.take().context("missing ACP output")?).lines();
         let mut a = Self {
             watch,
             lease,
+            _relay: relay,
+            approve: cfg.unattended && !cfg.unconfined,
             lines,
             id: 0,
             session: String::new(),
@@ -130,8 +196,13 @@ impl Agent {
             .await?;
         let server =
             McpServerStdio::new("agenthub", std::env::current_exe()?).args(vec!["mcp".into()]);
+        // Not every agent passes its own environment on.
+        let server = match &a._relay {
+            Some(relay) => server.env(vec![EnvVariable::new(relay::VARIABLE, &*relay.address)]),
+            None => server,
+        };
         let mut req = NewSessionRequest::new(a.lease.workdir.clone());
-        if cfg.sandbox.is_none() && !cfg.clone_workspace && cfg.harness_profile == "workspace" {
+        if cfg.sandbox.is_none() {
             req = req.mcp_servers(vec![McpServer::Stdio(server)]);
         }
         let (res, _) = a.rpc("session/new", req).await?;
@@ -149,51 +220,50 @@ impl Agent {
         Ok(self.rpc("session/prompt", req).await?.1)
     }
 }
-fn native_args(h: HarnessKind) -> Vec<String> {
-    let args: &[&str] = match h {
-        HarnessKind::ClaudeCode => &["claude", "-p", "--output-format", "json"],
-        HarnessKind::Codex => &["codex", "exec", "--json"],
-        HarnessKind::GeminiCli => &["gemini", "--output-format", "json", "-p"],
-        HarnessKind::OpenCode => &["opencode", "run", "--format", "json"],
-    };
-    args.iter().map(|v| v.to_string()).collect()
-}
-async fn native(cfg: &Config, h: HarnessKind, text: &str, watch: Watch) -> Result<String> {
-    let mut args = cfg
-        .native
-        .get(h.name())
-        .cloned()
-        .unwrap_or_else(|| native_args(h));
+async fn native(cfg: &Config, h: &Harness, text: &str, watch: Watch) -> Result<String> {
+    let mut args = vendor::prompt(cfg, h)?;
     args.push(text.into());
-    let mut lease = job(cfg, h.name(), &args, watch, 0)?.piped(cfg)?;
+    let (job, _relay) = job(cfg, h, args, Purpose::Prompt, watch, 0)?;
+    let mut lease = job.piped(cfg)?;
     lease.stdin.take();
-    let mut lines = BufReader::new(lease.stdout.take().context("missing output")?).lines();
-    let mut result = String::new();
-    while let Some(line) = lines.next_line().await? {
-        let v: Value = serde_json::from_str(&line)?;
-        for key in ["/result", "/response", "/item/text", "/part/text", "/text"] {
-            if let Some(s) = v.pointer(key).and_then(Value::as_str) {
-                result.push_str(s);
-                break;
+    let mut output = vec![];
+    // Enough for any answer, and a limit for an agent that never stops.
+    let mut stdout = lease
+        .stdout
+        .take()
+        .context("missing output")?
+        .take(64 << 20);
+    stdout.read_to_end(&mut output).await?;
+    drop(stdout);
+    let ended = lease.wait().await?;
+    let answer = vendor::answer(&String::from_utf8_lossy(&output));
+    if let Err(error) = ended.success() {
+        // What the agent said is more useful than its status.
+        return Err(match answer {
+            Err(reason) => error.context(reason),
+            Ok(_) if !ended.errors.is_empty() => {
+                let last: Vec<_> = ended.errors.lines().rev().take(5).collect();
+                let last: Vec<_> = last.into_iter().rev().collect();
+                error.context(clean(&last.join("\n")))
             }
-        }
+            Ok(_) => error,
+        });
     }
-    lease.wait().await?.success()?;
     if cfg.clone_workspace {
         let id = snapshot(
             &Store::open(&cfg.home)?,
             &lease.workdir,
-            h.name(),
+            &h.name,
             text,
             true,
         )?;
         eprintln!("Clone capsule: {id}");
     }
-    Ok(clean(&result))
+    Ok(clean(&answer?))
 }
 pub struct Shell {
     pub cfg: Config,
-    pub harness: HarnessKind,
+    pub harness: Harness,
     agent: Option<Agent>,
     goal: String,
     context: String,
@@ -201,7 +271,7 @@ pub struct Shell {
     events: mpsc::UnboundedReceiver<Retired>,
 }
 impl Shell {
-    pub fn new(cfg: Config, harness: HarnessKind) -> Self {
+    pub fn new(cfg: Config, harness: Harness) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         Self {
             tx,
@@ -222,28 +292,25 @@ impl Shell {
         let watch = || {
             Watch::new(
                 self.cfg.home.clone(),
-                self.harness.name().into(),
+                self.harness.name.clone(),
                 self.goal.clone(),
                 self.tx.clone(),
             )
         };
         if self.agent.is_none() {
-            let args =
-                self.cfg
-                    .acp
-                    .get(self.harness.name())
-                    .cloned()
-                    .or_else(|| match self.harness {
-                        HarnessKind::GeminiCli => Some(vec!["gemini".into(), "--acp".into()]),
-                        HarnessKind::OpenCode => Some(vec!["opencode".into(), "acp".into()]),
-                        _ => None,
-                    });
+            // Their server would use the background service, which is out of the reach
+            // of the sandbox.
+            let args = vendor::protocol(&self.cfg, &self.harness).filter(|_| {
+                self.harness.kind != Some(HarnessKind::OpenCode)
+                    || self.cfg.unconfined
+                    || self.cfg.acp.contains_key(&self.harness.name)
+            });
             if let Some(args) = args {
-                match Agent::start(&self.cfg, self.harness, &args, watch()?).await {
+                match Agent::start(&self.cfg, &self.harness, args, watch()?).await {
                     Ok(a) => self.agent = Some(a),
                     Err(e)
                         if self.cfg.sandbox.is_none()
-                            && !self.cfg.acp.contains_key(self.harness.name()) =>
+                            && !self.cfg.acp.contains_key(&self.harness.name) =>
                     {
                         eprintln!("ACP unavailable ({e:#}), using native CLI")
                     }
@@ -267,7 +334,7 @@ impl Shell {
             self.context.clear();
             answer
         } else {
-            let r = native(&self.cfg, self.harness, &input, watch()?).await?;
+            let r = native(&self.cfg, &self.harness, &input, watch()?).await?;
             self.context = format!(
                 "Previous request: {}\nResponse: {}",
                 self.goal,
@@ -287,7 +354,7 @@ impl Shell {
             self.agent
                 .as_ref()
                 .map(|a| a.session.as_str())
-                .unwrap_or(self.harness.name()),
+                .unwrap_or(&self.harness.name),
             &self.goal,
             partial,
         )?;
@@ -297,7 +364,7 @@ impl Shell {
         self.goal.clear();
         Ok(id)
     }
-    pub fn wake(&mut self, h: HarnessKind, id: &str) -> Result<()> {
+    pub fn wake(&mut self, h: Harness, id: &str) -> Result<()> {
         ensure!(self.agent.is_none(), "hibernate before switching");
         let capsule = read(&Store::open(&self.cfg.home)?, id)?;
         self.context = serde_json::to_string(&capsule)?;
@@ -306,10 +373,8 @@ impl Shell {
     }
 }
 pub async fn shell(mut cfg: Config) -> Result<()> {
-    let _guard = delegate::exclusive(&cfg)?;
     cfg.control = Some(cfg.home.join(format!("delegate-{}", uuid::Uuid::new_v4())));
-
-    let h = HarnessKind::parse(&cfg.harness)?;
+    let h = Harness::resolve(&cfg, &cfg.harness)?;
     interactive(Shell::new(cfg, h)).await
 }
 pub async fn interactive(mut sh: Shell) -> Result<()> {
@@ -320,7 +385,7 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
     // so an unused prompt ends them as well, shortly after memcage would have.
     let idle = Duration::from_secs(sh.cfg.harness_idle) + IDLE_WARNING;
     loop {
-        eprint!("{}> ", sh.harness.name());
+        eprint!("{}> ", sh.harness.name);
         std::io::stderr().flush()?;
         let line = tokio::select! {
             line=stdin.next_line()=>line?,
@@ -329,9 +394,9 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
             Some(retired)=sh.events.recv()=>{
                 if let Some(a)=&sh.agent && a.lease.handle.lease_id!=retired.lease{continue}
                 if let Some(mut a)=sh.agent.take(){a.lease.stop().await?;}
-                eprintln!("{} hibernated because {}. Handoff capsule: {}",sh.harness.name(),retired.reason,retired.capsule);
+                eprintln!("{} hibernated because {}. Handoff capsule: {}",sh.harness.name,retired.reason,retired.capsule);
                 sh.goal.clear();
-                sh.wake(sh.harness,&retired.capsule)?;
+                sh.wake(sh.harness.clone(),&retired.capsule)?;
                 continue
             },
             _=tokio::time::sleep(idle),if sh.agent.is_some()=>Some("/idle".into()),
@@ -350,14 +415,14 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
         }
         if line.starts_with("/switch ") || line == "/idle" {
             let next = match line.strip_prefix("/switch ") {
-                Some(n) => match HarnessKind::parse(n.trim()) {
+                Some(n) => match Harness::resolve(&sh.cfg, n.trim()) {
                     Ok(h) => h,
                     Err(e) => {
                         eprintln!("{e}");
                         continue;
                     }
                 },
-                None => sh.harness,
+                None => sh.harness.clone(),
             };
             match sh.hibernate(&root, false).await {
                 Ok(id) => sh.wake(next, &id)?,
@@ -392,7 +457,90 @@ pub async fn interactive(mut sh: Shell) -> Result<()> {
     }
     Ok(())
 }
-pub async fn raw(cfg: &Config, h: HarnessKind) -> Result<()> {
+/// Runs the command line of a harness with the user's own arguments.
+pub async fn launch(
+    cfg: &Config,
+    h: &Harness,
+    args: Vec<String>,
+    terminal: bool,
+) -> Result<Option<Ended>> {
+    let mut all = vendor::program(cfg, h)?;
+    all.extend(args);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let watch = Watch::new(cfg.home.clone(), h.name.clone(), "raw terminal".into(), tx)?;
+    // Someone may be reading the screen, so there is no idle limit.
+    let (job, _relay) = job(cfg, h, all, Purpose::Direct, watch, 0)?;
+    if terminal {
+        on_terminal(cfg, job).await
+    } else {
+        on_pipes(cfg, job).await
+    }
+}
+/// Waits for the agent, or ends it when the hub is told to stop.
+struct Signals([tokio::signal::unix::Signal; 3]);
+impl Signals {
+    fn new() -> Result<Self> {
+        Ok(Self([
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+        ]))
+    }
+    async fn recv(&mut self) {
+        let [a, b, c] = &mut self.0;
+        tokio::select! { _=a.recv()=>{}, _=b.recv()=>{}, _=c.recv()=>{} }
+    }
+}
+async fn on_pipes(cfg: &Config, job: Job) -> Result<Option<Ended>> {
+    use std::io::{IsTerminal, Read};
+    let mut signals = Signals::new()?;
+    let mut lease = job.piped(cfg)?;
+    let mut stdout = lease.stdout.take().context("missing output")?;
+    if let Some(mut input) = lease
+        .stdin
+        .take()
+        .filter(|_| !std::io::stdin().is_terminal())
+    {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+        // Reading may never end, so no part of the runtime can wait for it.
+        std::thread::spawn(move || {
+            let mut buffer = [0; 64 * 1024];
+            while let Ok(n @ 1..) = std::io::stdin().read(&mut buffer) {
+                if tx.blocking_send(buffer[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(bytes) = rx.recv().await {
+                if input.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let drain = tokio::spawn(async move {
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = stdout.read(&mut buffer).await {
+            let mut out = std::io::stdout().lock();
+            if out
+                .write_all(&buffer[..n])
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let ended = tokio::select! {
+        ended=lease.wait()=>Some(ended?),
+        _=signals.recv()=>None,
+    };
+    lease.stop().await?;
+    drain.await?;
+    Ok(ended)
+}
+async fn on_terminal(cfg: &Config, job: Job) -> Result<Option<Ended>> {
     use std::io::IsTerminal;
     struct Restore(String);
     impl Drop for Restore {
@@ -420,8 +568,7 @@ pub async fn raw(cfg: &Config, h: HarnessKind) -> Result<()> {
     };
     // Before the first size is read, so that no change is missed.
     let mut resize = signal(SignalKind::window_change())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
+    let mut signals = Signals::new()?;
     let pair = nix::pty::openpty(None, None)?;
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     for fd in [&pair.master, &pair.slave] {
@@ -431,11 +578,7 @@ pub async fn raw(cfg: &Config, h: HarnessKind) -> Result<()> {
     let screen = pair.master.try_clone()?;
     let mut output = std::fs::File::from(pair.master);
     let mut input = output.try_clone()?;
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let watch = Watch::new(cfg.home.clone(), h.name().into(), "raw terminal".into(), tx)?;
-    // Someone may be reading the screen, so there is no idle limit.
-    let mut lease =
-        job(cfg, h.name(), &[h.name().into()], watch, 0)?.on_terminal(cfg, pair.slave)?;
+    let mut lease = job.on_terminal(cfg, pair.slave)?;
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin(), &mut input);
     });
@@ -444,18 +587,13 @@ pub async fn raw(cfg: &Config, h: HarnessKind) -> Result<()> {
         tokio::select! {
             ended=lease.wait()=>break Some(ended?),
             _=resize.recv()=>rustix::termios::tcsetwinsize(&screen, terminal_size())?,
-            _=tokio::signal::ctrl_c()=>break None,
-            _=term.recv()=>break None,
-            _=hangup.recv()=>break None,
+            _=signals.recv()=>break None,
         }
     };
     lease.stop().await?;
     // The last output often explains a failure.
     drain.await??;
-    match ended {
-        Some(ended) => ended.success(),
-        None => Ok(()),
-    }
+    Ok(ended)
 }
 /// Copies terminal output as it arrives. A prompt does not end with a newline.
 fn show(output: &mut impl std::io::Read) -> std::io::Result<()> {

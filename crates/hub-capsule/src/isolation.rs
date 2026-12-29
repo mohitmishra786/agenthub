@@ -1,5 +1,8 @@
 //! Compose memcage's policy, cache and VM APIs without implementing a sandbox here.
-use crate::lease::Job;
+use crate::{
+    lease::{self, Job},
+    preset::{self, Launch},
+};
 use anyhow::{Context, Result, ensure};
 use hub_schema::Config;
 use memcage_cache::mount::{CacheLease, CacheRoot};
@@ -23,6 +26,7 @@ use std::{
 pub(crate) struct Resources {
     caches: Option<CacheLease>,
     scratch: Option<Scratch>,
+    slot: Option<std::fs::File>,
 }
 
 fn options(cfg: &Config, profile: SandboxProfile) -> Result<PolicyOptions> {
@@ -37,10 +41,8 @@ fn options(cfg: &Config, profile: SandboxProfile) -> Result<PolicyOptions> {
     ] {
         opts.denied_paths.push(resolve(&state.join(file))?);
     }
-    if profile != SandboxProfile::Workspace {
-        opts.denied_paths
-            .push(resolve(&std::path::absolute(&cfg.home)?)?);
-    }
+    opts.denied_paths
+        .push(resolve(&std::path::absolute(&cfg.home)?)?);
     Ok(opts)
 }
 
@@ -89,41 +91,74 @@ fn binary(cmd: &Command) -> Result<PathBuf> {
         .map_err(Into::into)
 }
 
-fn minimal_env(cmd: &mut Command) {
+fn minimal_env(cmd: &mut Command, keep: &[&str]) {
     // Remove inherited credentials before even the single-threaded helper runs.
     for (key, _) in env::vars_os() {
-        if !matches!(
-            key.to_str(),
-            Some(
-                "PATH"
-                    | "HOME"
-                    | "LANG"
-                    | "LC_ALL"
-                    | "TERM"
-                    | "USER"
-                    | "LOGNAME"
-                    | "SHELL"
-                    | "TZ"
-                    | "__CF_USER_TEXT_ENCODING"
+        if !key.to_str().is_some_and(|k| keep.contains(&k))
+            && !matches!(
+                key.to_str(),
+                Some(
+                    "PATH"
+                        | "HOME"
+                        | "LANG"
+                        | "LC_ALL"
+                        | "TERM"
+                        | "USER"
+                        | "LOGNAME"
+                        | "SHELL"
+                        | "TZ"
+                        | "__CF_USER_TEXT_ENCODING"
+                )
             )
-        ) {
+        {
             cmd.env_remove(key);
         }
     }
 }
 
+/// Marks the denials of this policy in the system log, so that a failure can name
+/// its cause.
+fn tagged(policy: &str, id: &str) -> String {
+    let mut out = String::with_capacity(policy.len() * 2);
+    for line in policy.lines() {
+        match line.strip_suffix(')') {
+            Some(rule) if line.starts_with("(deny ") => {
+                out.push_str(&format!("{rule} (with message \"{id}\"))"))
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
 impl Job {
-    pub fn harness(&mut self, cfg: &Config) -> Result<()> {
+    pub fn harness(&mut self, cfg: &Config, launch: &Launch) -> Result<()> {
+        self.resources.slot = Some(lease::slot(cfg)?);
+        lease::warn_about_memory(cfg);
+        if cfg.unconfined {
+            ensure!(
+                cfg.sandbox.is_none() && !cfg.clone_workspace && cfg.harness_network.is_none(),
+                "--no-sandbox excludes --sandbox, --clone and --net"
+            );
+            preset::environment(&mut self.command, cfg, launch);
+            let state = StateDir::open(StateDir::default_path()?)?;
+            self.resources.scratch = Some(state.create_scratch(&self.id)?);
+            return Ok(());
+        }
         let profile = cfg.harness_profile.parse()?;
         ensure!(
             matches!(profile, SandboxProfile::Workspace | SandboxProfile::Build),
             "invalid harness profile"
         );
         let mut opts = options(cfg, profile)?;
-        if let Some(net) = &cfg.harness_network {
-            opts.network = net.parse()?;
-        }
-        let root = self.workdir.canonicalize()?;
+        opts.network = preset::network(cfg, launch.harness)?;
+        let folder = self.workdir.canonicalize()?;
+        let root = if cfg!(target_os = "macos") || cfg.sandbox.is_some() || cfg.clone_workspace {
+            preset::project(&folder)?
+        } else {
+            folder.clone()
+        };
         let state = StateDir::open(StateDir::default_path()?)?;
         let scratch = state.create_scratch(&self.id)?;
         let guest = cfg
@@ -132,8 +167,6 @@ impl Job {
             .map(|_| Path::new("/var/cache/memcage"));
         if cfg.clone_workspace || guest.is_some() {
             // Both a clone and a guest mount expose a complete directory tree.
-            opts.denied_paths
-                .push(resolve(&std::path::absolute(&cfg.home)?)?);
             allow_sharing(&opts, &root)?;
             for sensitive in [".ssh", ".aws", ".gnupg", "Library/Keychains"] {
                 ensure!(
@@ -141,7 +174,6 @@ impl Job {
                     "refusing a credential-containing workspace"
                 );
             }
-            self.command.env_remove("AGENTHUB_CONTROL");
         }
         let caches = CacheRoot::open(&CacheRoot::default_path()?)?.acquire(&root, guest)?;
         if cfg.clone_workspace {
@@ -149,11 +181,14 @@ impl Job {
             if clone_workspace(&root, &copy)? == CloneMethod::Copied {
                 eprintln!("APFS CoW unavailable. Copied workspace into private scratch.");
             }
-            self.workdir = copy;
+            self.workdir = copy.join(folder.strip_prefix(&root).unwrap_or(Path::new("")));
+            self.project = copy;
+        } else {
+            self.project = root;
         }
         if let Some(image) = &cfg.sandbox {
             let mut spec = spec(self, SandboxTier::MicroVm)?;
-            spec.read_write_paths.push(self.workdir.clone());
+            spec.read_write_paths.push(self.project.clone());
             let mut vm = VmSpec::new(&spec, image)?;
             vm.network = cfg.sandbox_network.parse()?;
             for m in caches.mounts() {
@@ -177,27 +212,24 @@ impl Job {
             self.command = MsbBackend::locate()?.command(&vm)?;
         } else {
             let mut spec = spec(self, SandboxTier::NativeSeatbelt)?;
-            spec.read_write_paths.push(resolve(&self.workdir)?);
-            spec.read_only_paths.push(resolve(&binary(&self.command)?)?);
+            let access = if cfg!(target_os = "macos") {
+                preset::access(cfg, launch, &resolve(&self.project)?)?
+            } else {
+                Default::default()
+            };
+            spec.read_only_paths.extend(preset::program(&self.command)?);
+            spec.read_only_paths.push(resolve(&env::current_exe()?)?);
+            spec.read_only_paths.extend(access.read);
+            spec.read_write_paths.extend(access.write);
+            opts.denied_paths.extend(access.deny);
             let tmp = scratch.subdirectory("tmp")?;
             self.command.current_dir(&self.workdir);
             if profile == SandboxProfile::Build {
-                minimal_env(&mut self.command);
-                self.command.env_remove("AGENTHUB_CONTROL");
-            } else if !cfg.clone_workspace {
-                // Trusted harness hooks and stdio MCP need the hub's application state.
-                spec.read_write_paths
-                    .push(resolve(&std::path::absolute(&cfg.home)?)?);
-                spec.read_only_paths.push(resolve(&env::current_exe()?)?);
+                minimal_env(&mut self.command, preset::LOCATIONS);
             }
+            preset::environment(&mut self.command, cfg, launch);
             self.command.env("TMPDIR", &tmp);
             spec.read_write_paths.push(resolve(&tmp)?);
-            for path in &cfg.harness_read {
-                spec.read_only_paths.push(resolve(path)?);
-            }
-            for path in &cfg.harness_write {
-                spec.read_write_paths.push(resolve(path)?);
-            }
             for m in caches.mounts() {
                 spec.read_write_paths.push(resolve(&m.host_path)?);
                 for (name, path) in m.environment() {
@@ -212,7 +244,7 @@ impl Job {
                 }
             }
             if cfg!(target_os = "macos") {
-                self.policy = compile_with(&spec, &opts)?;
+                self.policy = tagged(&compile_with(&spec, &opts)?, &self.id) + &access.rules;
             }
         }
         self.resources.caches = Some(caches);
@@ -220,6 +252,16 @@ impl Job {
         Ok(())
     }
 
+    /// A file that only this command can read. It goes away with the command.
+    pub fn private_file(&self, name: &str, text: &str) -> Result<PathBuf> {
+        let scratch = self.resources.scratch.as_ref();
+        let path = scratch
+            .context("no private folder")?
+            .subdirectory("tmp")?
+            .join(name);
+        hub_schema::cache_write(&path, text.as_bytes())?;
+        Ok(path)
+    }
     pub fn browser(&mut self, cfg: &Config, profile: &Path, remote: bool) -> Result<()> {
         ensure!(
             cfg!(target_os = "macos") || cfg.mock_browser,
@@ -248,7 +290,7 @@ impl Job {
         hub_schema::private_dir(&tmp)?;
         spec.workdir = profile.clone();
         spec.read_write_paths.push(resolve(&profile)?);
-        minimal_env(&mut self.command);
+        minimal_env(&mut self.command, &[]);
         self.command
             .current_dir(&profile)
             .env("TMPDIR", &tmp)

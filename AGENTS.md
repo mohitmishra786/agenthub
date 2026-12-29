@@ -8,8 +8,16 @@ truth. Follow the phase order and exit gates. Keep Rustls as the portable defaul
 ## Runtime constraints
 
 - Budget for 16 GB of unified RAM on Apple Silicon. Use no Docker, Playwright,
-  Node browser stack or DuckDB. Keep one active harness. Save its deterministic
-  capsule before retiring the lease on switch, idle or yellow memory pressure.
+  Node browser stack or DuckDB. Allow `max_agents` (3) agents of `harness_mb`
+  (3 GB) at once, each with a lock in `state/agents`. Save the deterministic
+  capsule of an agent before retiring it on switch, idle or yellow memory pressure.
+- Never read, copy or proxy a vendor's login. Start the vendor's own program and
+  let it sign in. Remove every variable in `auth::BILLING` from each agent and set
+  only the ones of its account. Configuration holds names of keys, never keys.
+- Keep the store closed to agents. Their MCP servers and hooks go through the relay
+  of the process that started them, which enforces network and delegation limits.
+  Run Git on their repositories only through `hub_trace`, which ignores settings
+  that start programs.
 - Dependencies flow only from agenthub to memcage. Pin all six libraries to
   Git tag `v0.1.1`. Use the memcage lease store for recovery, never legacy
   PIDs. Start every leased command through memcage's `Launcher` and call

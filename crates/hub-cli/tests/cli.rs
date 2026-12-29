@@ -17,12 +17,19 @@ fn hub(dir: &Path) -> Command {
         .env("MEMCAGE_CACHE_DIR", dir.join("cache"))
         // Normal, whatever the pressure on this machine is.
         .env("AGENTHUB_TEST_PRESSURE", "/dev/null")
-        .env_remove("AGENTHUB_CONTROL")
+        .env_remove("AGENTHUB_RELAY")
+        .env_remove("AGENTHUB_DELEGATE_DEPTH")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("XDG_DATA_HOME");
     cmd
+}
+/// A project folder. Agents refuse to start in the home directory itself.
+fn work(home: &Path) -> Result<std::path::PathBuf> {
+    let dir = home.join("work");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 fn run(dir: &Path, args: &[&str]) -> Result<Value> {
     let out = hub(dir).args(args).output()?;
@@ -169,7 +176,7 @@ read -r wait
 fn session(home: &Path) -> Result<std::process::Child> {
     configure(home, "codex", "acp", ACP)?;
     let mut child = hub(home)
-        .current_dir(home)
+        .current_dir(work(home)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -204,7 +211,7 @@ fn typed_exchange_and_failed_switch() -> Result<()> {
                 r.get::<_, i64>(2)?
             ))
         )?,
-        (600, 4096, 3277)
+        (600, 3072, 2458)
     );
     // No VCS repository here. Snapshot failure must leave the same ACP session alive.
     writeln!(child.stdin.take().unwrap(), "/switch gemini\nagain")?;
@@ -388,7 +395,7 @@ echo '{"result":"vm"}'
     for arg in [
         "--net none",
         "--mount-dir",
-        "--memory 4096M",
+        "--memory 3072M",
         "CARGO_TARGET_DIR=",
         "example/linux:1 -- /bin/sh",
     ] {
@@ -617,11 +624,11 @@ fn raw_attach_explains_why_the_agent_ended() -> Result<()> {
 #[test]
 fn only_critical_pressure_ends_an_agent_in_use() -> Result<()> {
     let t = tempfile::tempdir()?;
-    repository(t.path())?;
+    repository(&work(t.path())?)?;
     let level = t.path().join("pressure");
     fs::write(&level, "warning")?;
     let out = raw(t.path(), "sleep 1; echo done")?
-        .current_dir(t.path())
+        .current_dir(work(t.path())?)
         .env("AGENTHUB_TEST_PRESSURE", &level)
         .output()?;
     ensure!(out.status.success(), "{out:?}");
@@ -629,7 +636,7 @@ fn only_critical_pressure_ends_an_agent_in_use() -> Result<()> {
 
     fs::write(&level, "critical")?;
     let out = raw(t.path(), "sleep 60")?
-        .current_dir(t.path())
+        .current_dir(work(t.path())?)
         .env("AGENTHUB_TEST_PRESSURE", &level)
         .output()?;
     assert!(!out.status.success());
@@ -660,7 +667,7 @@ fn unused_agents_hibernate() -> Result<()> {
     for reason in ["idle", "pressure"] {
         let t = tempfile::tempdir()?;
         let home = t.path();
-        repository(home)?;
+        repository(&work(home)?)?;
         configure(home, "codex", "acp", ACP)?;
         let level = home.join("pressure");
         // Present from the start, as on a machine that is always busy.
@@ -674,7 +681,7 @@ fn unused_agents_hibernate() -> Result<()> {
             )?;
         }
         let mut child = hub(home)
-            .current_dir(home)
+            .current_dir(work(home)?)
             .env("AGENTHUB_TEST_PRESSURE", &level)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -715,7 +722,7 @@ fn an_agent_that_disappears_is_explained_and_replaced() -> Result<()> {
     let body = "read -r a\necho '{\"id\":1,\"result\":{}}'\nread -r b\necho '{\"id\":2,\"result\":{\"sessionId\":\"s\"}}'\nread -r c\nexit 7";
     configure(home, "codex", "acp", body)?;
     let mut child = hub(home)
-        .current_dir(home)
+        .current_dir(work(home)?)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;

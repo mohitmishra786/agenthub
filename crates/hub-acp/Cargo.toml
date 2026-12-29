@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-nix = { version="0.31", features=["term","fs"] }
+nix = { version="0.31", features=["term","fs","signal"] }
 rustix = { version = "1", features = ["termios"] }
 tempfile.workspace = true
 uuid = {version="1",features=["v4"]}
@@ -21,3 +21,4 @@ serde_json.workspace = true
 tokio.workspace = true
 agent-client-protocol = "5.10"
 serde.workspace = true
+toml.workspace = true

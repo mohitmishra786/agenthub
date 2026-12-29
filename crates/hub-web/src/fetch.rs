@@ -41,6 +41,12 @@ pub fn allowed(cfg: &Config, ip: IpAddr, explicit_local: bool) -> bool {
         }
     }
 }
+/// Whether an address stays on this machine.
+pub fn loopback(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.username().is_empty() && local(&url)
+    })
+}
 pub fn local(url: &Url) -> bool {
     matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }

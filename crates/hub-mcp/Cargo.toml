@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 hub-acp.workspace = true
+hub-hook.workspace = true
 hub-web.workspace = true
 hub-capsule.workspace = true
 hub-schema.workspace = true
@@ -17,7 +18,7 @@ hub-redact.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-async-rw", "transport-io"] }
 
 [dev-dependencies]
 tempfile.workspace = true

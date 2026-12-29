@@ -3,12 +3,14 @@
 mod doctor;
 mod gc;
 mod init;
+mod launch;
 
 #[path = "../../../benches/suite.rs"]
 mod suite;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use hub_hook::Scope;
 use hub_schema::Config;
+use std::process::ExitCode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
     Plain,
@@ -19,7 +21,12 @@ enum Format {
 #[command(
     name = "hub",
     version,
-    about = "Local agent telemetry and sessions. Defaults to the interactive ACP shell."
+    about = "Runs coding agents in a sandbox, with shared memory and local telemetry.",
+    long_about = "Runs coding agents in a sandbox, with shared memory and local telemetry.\n\n\
+        ah claude|codex|opencode|gemini [ARGS]  Run an agent, or one from [harnesses] in config.toml.\n\
+        ah                                      Prompt agents and /switch between them.\n\n\
+        Options of an agent follow its name. --auth, --profile, --max-budget-usd, --add-dir,\n\
+        --allow-read, --net, --no-sandbox and --capsule belong to ah there too, up to `--`."
 )]
 struct Cli {
     /// Use a disposable workspace for each leased workload.
@@ -28,12 +35,31 @@ struct Cli {
     /// Run in an OCI image through memcage and msb.
     #[arg(long, global = true, value_name = "IMAGE")]
     sandbox: Option<String>,
-    /// Grant networking to the harness or guest.
+    /// Network of the agent (allow by default) or guest (deny by default).
     #[arg(long,global=true,value_parser=["deny","localhost","allow"])]
     net: Option<String>,
-    /// Native Seatbelt profile.
-    #[arg(long,global=true,value_parser=["workspace","build"])]
+    /// API account from [auth.profiles] in config.toml. `workspace` and `build` select
+    /// a sandbox profile instead.
+    #[arg(long, global = true)]
     profile: Option<String>,
+    /// Pay with a subscription (default) or an API key.
+    #[arg(long,global=true,value_parser=["subscription","api"])]
+    auth: Option<String>,
+    /// Spend cap of a one-shot run. Only Claude Code can enforce it.
+    #[arg(long, global = true, value_name = "USD")]
+    max_budget_usd: Option<f64>,
+    /// Folder outside the project that the agent may change. Can be repeated.
+    #[arg(long, global = true, value_name = "DIR")]
+    add_dir: Vec<std::path::PathBuf>,
+    /// File or folder outside the project that the agent may read. Can be repeated.
+    #[arg(long, global = true, value_name = "PATH")]
+    allow_read: Vec<std::path::PathBuf>,
+    /// Run the agent without a sandbox.
+    #[arg(long, global = true)]
+    no_sandbox: bool,
+    /// Handoff capsule that the agent continues from.
+    #[arg(long, global = true, value_name = "ID")]
+    capsule: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -54,6 +80,11 @@ enum Command {
         /// Exclusively create snippet files in DIR. Never edit live settings.
         #[arg(long, value_name = "DIR")]
         write: Option<std::path::PathBuf>,
+    },
+    /// Show which accounts the agents use.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
     },
     /// Run the local telemetry receiver and log tailer.
     Daemon {
@@ -128,6 +159,15 @@ enum Command {
     },
 }
 
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum AuthCommand {
+    /// Report the login and account of every agent, without keys or identities.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -149,10 +189,39 @@ fn payload() -> anyhow::Result<Option<serde_json::Value>> {
     }
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
+/// Sends the event of a confined agent to the process that started it.
+fn relayed(event: &str, format: Format, scope: Scope) -> anyhow::Result<Option<String>> {
+    use hub_acp::relay::{self, Service};
+    use std::io::{IsTerminal, Read, Write};
+    let service = Service::Hook {
+        event: event.into(),
+        gemini: format == Format::GeminiJson,
+        all_projects: scope == Scope::All,
+    };
+    let Some(mut socket) = relay::connect(service)? else {
+        return Ok(None);
+    };
+    if event != "SessionStart" && !std::io::stdin().is_terminal() {
+        let mut input = vec![];
+        std::io::stdin().lock().read_to_end(&mut input)?;
+        socket.write_all(&input)?;
+    }
+    socket.shutdown(std::net::Shutdown::Write)?;
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer)?;
+    match answer.split_at_checked(1) {
+        Some(("\0", text)) => Ok(Some(text.into())),
+        Some((_, text)) => anyhow::bail!("{text}"),
+        None => anyhow::bail!("the relay closed the connection"),
+    }
+}
 fn hook(event: &str, format: Format, scope: Scope) -> anyhow::Result<()> {
     let run = || -> anyhow::Result<String> {
         use anyhow::Context;
         let event = hub_hook::canonical(event).context("unknown lifecycle event")?;
+        if let Some(output) = relayed(event, format, scope)? {
+            return Ok(output);
+        }
         let (home, input) = if event == "SessionStart" {
             (Config::location()?, serde_json::Value::Null)
         } else {
@@ -198,7 +267,7 @@ fn startup_hook(mut args: impl Iterator<Item = String>) -> Option<(Format, Scope
     }
     Some((format, scope))
 }
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     // Must stay first. Confined commands start through another copy of this program.
     hub_capsule::dispatch();
     // Skip clap, configuration, SQLite, and the async runtime on this path.
@@ -207,9 +276,25 @@ fn main() -> anyhow::Result<()> {
             .skip(1)
             .map_while(|a| a.into_string().ok()),
     ) {
-        return hook("SessionStart", format, scope);
+        return hook("SessionStart", format, scope).map(|()| ExitCode::SUCCESS);
     }
-    let cli = Cli::parse();
+    let _ = hub_acp::relay::SERVER.set(hub_mcp::relay);
+    let args = std::env::args_os()
+        .map(|a| a.into_string())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow::anyhow!("arguments have to be UTF-8"))?;
+    let name = match args.first().map(std::path::Path::new) {
+        Some(path) if path.file_name() == Some("ah".as_ref()) => "ah",
+        _ => "hub",
+    };
+    let (own, agent) = launch::split(args)?;
+    let matches = Cli::command()
+        .name(name)
+        .bin_name(name)
+        .get_matches_from(own);
+    let cli = Cli::from_arg_matches(&matches)
+        .map_err(|e| e.exit())
+        .unwrap();
     let cmd = cli.command;
     if matches!(cmd, Some(Command::Daemon { quiet: true, .. })) {
         let sink = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
@@ -217,13 +302,30 @@ fn main() -> anyhow::Result<()> {
         rustix::stdio::dup2_stdout(&sink)?;
     }
     let workload = matches!(cmd, None | Some(Command::Attach { .. } | Command::Mcp));
+    let starts = matches!(cmd, None | Some(Command::Attach { .. }));
+    if starts {
+        launch::outermost()?;
+    }
     anyhow::ensure!(
         workload
             || (!cli.clone_workspace
                 && cli.sandbox.is_none()
                 && cli.net.is_none()
-                && cli.profile.is_none()),
-        "isolation options apply to the shell, attach or mcp"
+                && cli.profile.is_none()
+                && cli.auth.is_none()
+                && cli.max_budget_usd.is_none()
+                && cli.add_dir.is_empty()
+                && cli.allow_read.is_empty()
+                && !cli.no_sandbox),
+        "options for agents apply to the shell, an agent, attach or mcp"
+    );
+    anyhow::ensure!(
+        cli.capsule.is_none() || agent.is_some(),
+        "--capsule needs an agent, as in `ah codex --capsule ID`"
+    );
+    anyhow::ensure!(
+        cli.max_budget_usd.is_none_or(|v| v.is_finite() && v > 0.0),
+        "--max-budget-usd has to be positive"
     );
     anyhow::ensure!(
         cli.sandbox
@@ -235,8 +337,31 @@ fn main() -> anyhow::Result<()> {
         let mut cfg = Config::load()?;
         cfg.clone_workspace = cli.clone_workspace;
         cfg.sandbox = cli.sandbox;
-        if let Some(profile) = cli.profile {
-            cfg.harness_profile = profile;
+        cfg.unconfined = cli.no_sandbox;
+        cfg.choice.mode = cli
+            .auth
+            .as_deref()
+            .map(hub_schema::AuthMode::parse)
+            .transpose()?;
+        cfg.choice.max_budget_usd = cli.max_budget_usd;
+        match cli.profile {
+            Some(name) if matches!(name.as_str(), "workspace" | "build") => {
+                cfg.harness_profile = name
+            }
+            name => cfg.choice.profile = name,
+        }
+        for dir in &cli.add_dir {
+            cfg.add_dirs.push(std::path::absolute(dir)?);
+        }
+        for path in &cli.allow_read {
+            cfg.harness_read.push(std::path::absolute(path)?);
+        }
+        if let Some(depth) = std::env::var_os("AGENTHUB_DELEGATE_DEPTH") {
+            // A value that nobody can read stops delegation instead of allowing it.
+            cfg.depth = depth
+                .to_str()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(u32::MAX);
         }
         if let Some(net) = cli.net {
             if cfg.sandbox.is_some() {
@@ -247,15 +372,17 @@ fn main() -> anyhow::Result<()> {
         }
         Ok(cfg)
     };
+    if matches!(cmd, Some(Command::Mcp))
+        && let Some(socket) = hub_acp::relay::connect(hub_acp::relay::Service::Mcp)?
+    {
+        hub_acp::relay::splice(socket)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if matches!(
         cmd,
         None | Some(Command::Daemon { .. } | Command::Attach { .. } | Command::Mcp)
     ) {
-        // A nested stdio server is already inside its parent's lease and
-        // has no right to open the authoritative lease database.
-        if !matches!(cmd, Some(Command::Mcp)) || std::env::var_os("AGENTHUB_CONTROL").is_none() {
-            hub_capsule::lease::recover(&Config::location()?)?;
-        }
+        hub_capsule::lease::recover(&Config::location()?)?;
     }
     tracing::debug!(
         tools = hub_mcp::MEMORY_TOOLS.len(),
@@ -286,7 +413,8 @@ fn main() -> anyhow::Result<()> {
             let mut cfg = Config::load()?;
             cfg.prune |= prune || dry_run;
             if once {
-                return hub_ingest::tail::scan(&cfg, dry_run);
+                hub_ingest::tail::scan(&cfg, dry_run)?;
+                return Ok(ExitCode::SUCCESS);
             }
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -309,14 +437,24 @@ fn main() -> anyhow::Result<()> {
         ),
         Some(Command::Attach { harness, .. }) => {
             let cfg = configured()?;
-            let _lock = hub_acp::delegate::exclusive(&cfg)?;
-            runtime()?.block_on(hub_acp::raw(
-                &cfg,
-                hub_schema::HarnessKind::parse(harness.as_deref().unwrap_or(&cfg.harness))?,
-            ))?;
+            let agent = launch::Agent {
+                name: harness.unwrap_or_else(|| cfg.harness.clone()),
+                args: vec![],
+            };
+            return runtime()?.block_on(launch::run(&cfg, agent, None, true));
         }
+        Some(Command::Auth {
+            command: AuthCommand::Status { json },
+        }) => launch::status(&Config::load()?, json)?,
         Some(Command::Mcp) => runtime()?.block_on(hub_mcp::serve(configured()?))?,
-        None => runtime()?.block_on(hub_acp::shell(configured()?))?,
+        None => {
+            let (cfg, capsule) = (configured()?, cli.capsule);
+            let Some(agent) = agent else {
+                runtime()?.block_on(hub_acp::shell(cfg))?;
+                return Ok(ExitCode::SUCCESS);
+            };
+            return runtime()?.block_on(launch::run(&cfg, agent, capsule.as_deref(), false));
+        }
         Some(Command::Setup { name, binary }) => hub_web::chrome::install(&name, &binary)?,
         Some(Command::Bench {
             mock,
@@ -324,7 +462,8 @@ fn main() -> anyhow::Result<()> {
             mock_cdp,
         }) => {
             if let Some(port) = mock_cdp {
-                return runtime()?.block_on(suite::mock::serve(port));
+                runtime()?.block_on(suite::mock::serve(port))?;
+                return Ok(ExitCode::SUCCESS);
             }
             let report = runtime()?.block_on(suite::run(Config::load()?, mock, urls.as_deref()))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -348,7 +487,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", gc::run(plan)?);
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

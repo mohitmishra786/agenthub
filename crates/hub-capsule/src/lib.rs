@@ -1,6 +1,8 @@
 //! Hibernation commits the capsule before releasing any live process.
+mod denials;
 pub mod isolation;
 pub mod lease;
+pub mod preset;
 mod watch;
 use anyhow::{Result, ensure};
 use hub_redact::scrub;

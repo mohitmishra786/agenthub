@@ -1,10 +1,20 @@
 //! Stdio tool server. Keep stdout exclusive to MCP framing.
 use anyhow::{Context, Result};
+use hub_acp::relay::{Call, Service};
+use hub_hook::Scope;
 use hub_schema::Config;
 use hub_store::Store;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 pub const MEMORY_TOOLS: [&str; 5] = [
     "trace_for_files",
     "search_sessions",
@@ -19,7 +29,12 @@ pub const WEB_TOOLS: [&str; 5] = [
     "ui_act",
     "ui_screenshot",
 ];
-pub struct Server(pub Config, hub_web::waterfall::Engine);
+pub struct Server {
+    cfg: Config,
+    engine: hub_web::waterfall::Engine,
+    /// Folder that the agent works in.
+    root: PathBuf,
+}
 pub fn tools() -> Vec<Tool> {
     let string = json!({"type":"string"});
     let integer = json!({"type":"integer"});
@@ -29,7 +44,7 @@ pub fn tools() -> Vec<Tool> {
         ("read_blob","Read scrubbed evidence",json!({"id":string}),"id"),
         ("capsule_read","Read a handoff",json!({"id":string}),"id"),
         ("capsule_write","Save a handoff",json!({"capsule":{"type":"object"},"session":string}),"capsule"),
-        ("delegate","Run a sequential child from a capsule",json!({"harness":string,"mode":{"enum":["implement","review","test","sequential"]},"capsule_id":string,"clone":{"type":"boolean"},"sandbox":{"type":"string","minLength":1}}),"harness"),
+        ("delegate","Run a sequential child from a capsule",json!({"harness":string,"mode":{"enum":["implement","review","test","sequential"]},"capsule_id":string,"clone":{"type":"boolean"},"sandbox":{"type":"string","minLength":1},"profile":string,"max_budget_usd":{"type":"number"}}),"harness"),
         ("web_search","Search the web",json!({"query":string}),"query"),
         ("web_fetch","Fetch readable text",json!({"url":string}),"url"),
         ("ui_inspect","Get interactive @e refs",json!({"url":string,"layout":{"type":"boolean"},"reason":string}),"url"),
@@ -37,12 +52,12 @@ pub fn tools() -> Vec<Tool> {
         ("ui_screenshot","Capture a masked PNG",json!({"url":string,"width":integer,"height":integer}),""),
     ].into_iter().map(|(n,d,p,r)|Tool::new(n,d,Arc::new(json!({"type":"object","properties":p,"required":if n=="delegate"{vec!["harness","mode","capsule_id"]}else if r.is_empty(){vec![]}else{vec![r]}}).as_object().unwrap().clone()))).collect()
 }
-pub fn memory(cfg: &Config, name: &str, v: &Value) -> Result<Value> {
+pub fn memory(cfg: &Config, root: &Path, name: &str, v: &Value) -> Result<Value> {
     let db = Store::open(&cfg.home)?;
     let str_arg = |key: &str| v[key].as_str().context("missing string argument");
     Ok(match name {
         "trace_for_files" => {
-            let repo = hub_trace::repo(&std::env::current_dir()?);
+            let repo = hub_trace::repo(root);
             let mut edges = vec![];
             for path in v["files"]
                 .as_array()
@@ -70,6 +85,22 @@ pub fn memory(cfg: &Config, name: &str, v: &Value) -> Result<Value> {
         _ => anyhow::bail!("unknown tool"),
     })
 }
+/// The browser and the search run outside the sandbox of the agent, and must not
+/// give it a network that it does not have.
+fn permitted(cfg: &Config, name: &str, v: &Value) -> Result<()> {
+    // Without a URL, a tool looks at the page that is already open.
+    let local = || v["url"].as_str().is_none_or(hub_web::fetch::loopback);
+    let allowed = match cfg.reach.as_deref() {
+        None | Some("allow") => true,
+        Some("localhost") => name.starts_with("ui_") && local(),
+        Some(_) => false,
+    };
+    anyhow::ensure!(
+        allowed || !WEB_TOOLS.contains(&name),
+        "this agent has no network access. Start it with --net allow to use {name}"
+    );
+    Ok(())
+}
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -91,12 +122,14 @@ impl ServerHandler for Server {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let v = Value::Object(req.arguments.unwrap_or_default());
-        let result = if req.name == "delegate" {
-            hub_acp::delegate::request(&self.0, &v).await
+        let result = if let Err(e) = permitted(&self.cfg, &req.name, &v) {
+            Err(e)
+        } else if req.name == "delegate" {
+            hub_acp::delegate::request(&self.cfg, &v).await
         } else if WEB_TOOLS.contains(&req.name.as_ref()) {
-            self.1.call(&req.name, &v).await
+            self.engine.call(&req.name, &v).await
         } else {
-            memory(&self.0, &req.name, &v)
+            memory(&self.cfg, &self.root, &req.name, &v)
         };
         Ok(match result {
             Ok(mut v) if req.name == "ui_screenshot" => {
@@ -111,20 +144,82 @@ impl ServerHandler for Server {
             }
             Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
             Err(e) => {
-                CallToolResult::error(vec![ContentBlock::text(hub_redact::clean(&e.to_string()))])
+                let text = hub_redact::clean(&format!("{e:#}"));
+                CallToolResult::error(vec![ContentBlock::text(text)])
             }
         }
         .into())
     }
 }
-pub async fn serve(cfg: Config) -> Result<()> {
+/// Serves one client. The transport decides whether it is confined.
+async fn session<T, E, A>(cfg: Config, root: PathBuf, transport: T) -> Result<()>
+where
+    T: rmcp::transport::IntoTransport<RoleServer, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let engine = hub_web::waterfall::Engine::new(cfg.clone());
-    Server(cfg, engine.clone())
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
+    let server = Server {
+        cfg,
+        engine: engine.clone(),
+        root,
+    };
+    server.serve(transport).await?.waiting().await?;
     engine.shutdown().await
+}
+pub async fn serve(cfg: Config) -> Result<()> {
+    session(cfg, std::env::current_dir()?, rmcp::transport::stdio()).await
+}
+/// Serves an agent through the relay of the process that started it.
+pub fn relay(
+    cfg: Config,
+    call: Call,
+    stream: UnixStream,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+    Box::pin(async move {
+        match call.service {
+            Service::Mcp => session(cfg, call.cwd, stream.into_split()).await,
+            Service::Hook {
+                event,
+                gemini,
+                all_projects,
+            } => {
+                let (input, mut output) = stream.into_split();
+                let mut bytes = vec![];
+                input.take(32 << 20).read_to_end(&mut bytes).await?;
+                let answer = tokio::task::spawn_blocking(move || {
+                    hook(&cfg, &event, gemini, all_projects, &bytes, &call.cwd)
+                })
+                .await?;
+                let (status, text) = match answer {
+                    Ok(text) => (0, text),
+                    Err(e) => (1, hub_redact::clean(&format!("{e:#}"))),
+                };
+                output.write_u8(status).await?;
+                output.write_all(text.as_bytes()).await?;
+                Ok(())
+            }
+        }
+    })
+}
+fn hook(
+    cfg: &Config,
+    event: &str,
+    gemini: bool,
+    all: bool,
+    input: &[u8],
+    root: &Path,
+) -> Result<String> {
+    let scope = if all { Scope::All } else { Scope::Project };
+    let input = if input.trim_ascii().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(input)?
+    };
+    Ok(if gemini {
+        hub_hook::gemini(&cfg.home, event, &input, root, scope)?.to_string()
+    } else {
+        hub_hook::plain(&cfg.home, event, &input, root, scope)?
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -140,12 +235,35 @@ mod tests {
         assert!(serde_json::to_vec(&web).unwrap().len() <= 2000);
     }
     #[test]
+    fn tools_do_not_extend_the_network_of_an_agent() {
+        let mut cfg = Config::default();
+        let ok =
+            |cfg: &Config, name: &str, url: &str| permitted(cfg, name, &json!({"url":url})).is_ok();
+        assert!(ok(&cfg, "web_fetch", "https://example.org"));
+        cfg.reach = Some("deny".into());
+        for name in WEB_TOOLS {
+            assert!(!ok(&cfg, name, "http://127.0.0.1/"), "{name}");
+        }
+        assert!(ok(&cfg, "capsule_read", ""));
+        cfg.reach = Some("localhost".into());
+        assert!(!ok(&cfg, "web_search", ""));
+        assert!(ok(&cfg, "ui_inspect", "http://127.0.0.1:80/x"));
+        assert!(ok(&cfg, "ui_inspect", "http://[::1]:80/x"));
+        for url in [
+            "http://localhost.example.org/",
+            "http://localhost:1@example.org/",
+            "file:///x",
+        ] {
+            assert!(!ok(&cfg, "ui_inspect", url), "{url}");
+        }
+    }
+    #[test]
     fn round_trip() -> Result<()> {
         let t = tempfile::tempdir()?;
         let cfg = Config::open(t.path().into())?;
         let v = json!({"capsule":{"goal":"test","vcs_diff":"","last_test_error":null,"dead_ends":[],"blob_refs":[]}});
-        let id = memory(&cfg, "capsule_write", &v)?;
-        assert_eq!(memory(&cfg, "capsule_read", &id)?, v["capsule"]);
+        let id = memory(&cfg, t.path(), "capsule_write", &v)?;
+        assert_eq!(memory(&cfg, t.path(), "capsule_read", &id)?, v["capsule"]);
         Ok(())
     }
 }
