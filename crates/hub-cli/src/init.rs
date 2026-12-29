@@ -105,7 +105,7 @@ args = ["mcp"]
 [otel]
 log_user_prompt = false
 exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/logs", protocol = "binary", headers = {} } }
-trace_exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/traces", protocol = "binary", headers = {} } }"#.into(),
+metrics_exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/metrics", protocol = "binary", headers = {} } }"#.into(),
         },
         Snippet {
             file: "gemini-settings.snippet.json",

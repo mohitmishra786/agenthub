@@ -460,3 +460,140 @@ fn telemetry_names_the_account_and_memory_of_a_run() -> Result<()> {
     assert_eq!(v["memory"][1]["failed_exits"], 1);
     Ok(())
 }
+/// The daemon, three agents with hooks and tools, a separate tool server and
+/// previews of the cleanup all use one store at the same time.
+#[test]
+fn many_programs_share_one_store() -> Result<()> {
+    const ROUNDS: usize = 12;
+    let h = Home::new()?;
+    h.config("otlp_port = 0\n")?;
+    drop(h.state()?);
+    let agents = ["claude", "codex", "gemini"];
+    let capsule = |goal: &str| {
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capsule_write",
+            "arguments":{"capsule":{"goal":goal,"vcs_diff":"","last_test_error":null,"dead_ends":[],"blob_refs":[]}}}})
+    };
+    let search = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_sessions",
+        "arguments":{"query":"needle","origin":"claude","limit":5}}});
+    h.tool("client", CLIENT)?;
+    // Every agent runs until the others have started too.
+    let script = |name: &str, own: &str| {
+        format!(
+            "touch \"started-{own}\"\n\
+             while [ \"$(ls started-* | wc -l)\" -lt 4 ]; do sleep 0.05; done\n\
+             for i in $(seq {ROUNDS}); do\n\
+             echo \"{{\\\"session_id\\\":\\\"{name}-$i\\\",\\\"tool_name\\\":\\\"Edit\\\"}}\" | \"$HUB\" hook PostToolUse || exit 9\n\
+             \"$HUB\" hook SessionStart >/dev/null || exit 8\n\
+             done\n\
+             client '{}\n{search}' 1",
+            capsule(name)
+        )
+    };
+    for name in agents {
+        h.tool(name, &script(name, name))?;
+    }
+    h.tool("outside", &script("outside", "outside"))?;
+    let logs = h.path.join(".claude/projects/p");
+    fs::create_dir_all(&logs)?;
+    let mut daemon = h.ah(&["daemon"]).stderr(Stdio::piped()).spawn()?;
+    let mut running = vec![];
+    for name in agents {
+        running.push(
+            h.ah(&[name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+    }
+    let mut outside = h.ah(&[]);
+    outside
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(h.path.join("work"));
+    let mut shell = Command::new(h.path.join("bin/outside"));
+    for (key, value) in outside.get_envs() {
+        shell.env(key, value.unwrap_or_default());
+    }
+    running.push(
+        shell
+            .current_dir(h.path.join("work"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut log = fs::File::create(logs.join("s.jsonl"))?;
+    let mut lines = 0;
+    let mut previews = 0;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let states = running
+            .iter_mut()
+            .map(|c| c.try_wait())
+            .collect::<Result<Vec<_>, _>>()?;
+        if states.iter().all(Option::is_some) {
+            break;
+        }
+        // The others would wait for an agent that did not start.
+        let failed = states.iter().flatten().any(|s| !s.success());
+        if failed || std::time::Instant::now() > end {
+            for child in running.iter_mut().chain([&mut daemon]) {
+                let _ = Command::new("/bin/kill")
+                    .arg(child.id().to_string())
+                    .status();
+            }
+            let outputs: Vec<_> = running
+                .into_iter()
+                .map(|c| c.wait_with_output().map(|o| text(&o).1))
+                .collect();
+            panic!("{states:?} {outputs:#?}");
+        }
+        for _ in 0..50 {
+            lines += 1;
+            writeln!(
+                log,
+                "{}",
+                json!({"sessionId":"s","text":format!("needle {lines}")})
+            )?;
+        }
+        let out = h.ah(&["gc", "--dry-run", "--days", "1"]).output()?;
+        ensure!(out.status.success(), "{:?}", text(&out));
+        previews += 1;
+    }
+    for child in running {
+        let out = child.wait_with_output()?;
+        let (stdout, stderr) = text(&out);
+        ensure!(out.status.success(), "{stdout} {stderr}");
+        assert!(!stderr.to_lowercase().contains("lock"), "{stderr}");
+        let replies = answers(&stdout);
+        assert_eq!(replies.len(), 4, "{stdout} {stderr}");
+        for reply in &replies[2..] {
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        }
+    }
+    assert!(previews > 2);
+    let store = h.state()?;
+    let count = |sql: &str| store.db.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while count("SELECT count(*) FROM records WHERE origin='claude'")? < lines {
+        if std::time::Instant::now() > deadline {
+            Command::new("/bin/kill")
+                .arg(daemon.id().to_string())
+                .status()?;
+            let out = daemon.wait_with_output()?;
+            let found = store.stats()?;
+            panic!("{lines} records expected: {found:#} {:?}", text(&out));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Command::new("/bin/kill")
+        .arg(daemon.id().to_string())
+        .status()?;
+    let mut errors = String::new();
+    std::io::Read::read_to_string(daemon.stderr.as_mut().unwrap(), &mut errors)?;
+    assert!(daemon.wait()?.success(), "{errors}");
+    assert!(!errors.to_lowercase().contains("lock"), "{errors}");
+    assert_eq!(count("SELECT count(*) FROM capsules")?, 4);
+    assert_eq!(count("SELECT count(*) FROM cards")?, 4 * ROUNDS as i64);
+    Ok(())
+}

@@ -1,9 +1,10 @@
 # agenthub
 
 Agenthub is a local-first Rust workspace for running Claude Code, Codex CLI,
-Gemini CLI and OpenCode on a 16 GB Apple Silicon Mac. The design keeps one
-harness active, ties session history to code revisions and uses a five-tier
-web/UI engine to avoid keeping a full browser resident.
+Gemini CLI and OpenCode on a 16 GB Apple Silicon Mac. It runs each agent in a
+sandbox with a chosen account, gives all of them one shared memory, ties session
+history to code revisions and uses a five-tier web/UI engine to avoid keeping a
+full browser resident.
 
 [memcage v0.1.1](https://github.com/mohitmishra786/memcage/tree/v0.1.1)
 supervises harnesses and ephemeral browsers. On macOS, Seatbelt controls
@@ -15,6 +16,22 @@ Run trusted native code only there. Real browser launch requires macOS.
 Read the [architecture](docs/ARCHITECTURE.md) for the design and the
 [roadmap and benchmarks](docs/ROADMAP_AND_BENCHMARKS.md) for the build order,
 guardrails and performance targets.
+
+## Install
+
+Releases contain one program for Apple Silicon and its checksum. `ah` is a second
+name for it.
+
+```sh
+gh release download --repo mohitmishra786/agenthub --pattern 'hub-aarch64-apple-darwin*'
+shasum -a 256 -c hub-aarch64-apple-darwin.sha256
+install -m 755 hub-aarch64-apple-darwin ~/.local/bin/hub
+ln -sf hub ~/.local/bin/ah
+ah auth status
+ah claude
+```
+
+[Running agents](docs/RUNNING_AGENTS.md) describes accounts, sandbox and telemetry.
 
 ## Build and inspect
 
@@ -29,7 +46,7 @@ cargo test --workspace
 cargo run -p hub-cli -- --help
 ```
 
-Install with `cargo install --locked --path crates/hub-cli`. The default
+Install with `cargo install --locked --path crates/hub-cli` and add the link for `ah`. The default
 build uses Rustls, bundled SQLite with FTS5 and Zstd. Add
 `--features wreq-impersonate` for the BoringSSL backend on a machine with
 CMake, Clang and Perl. Production browser binaries are installed separately.
@@ -38,6 +55,11 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 
 | Command | Behaviour |
 | --- | --- |
+| `ah claude` | Run an agent: `claude`, `codex`, `opencode`, `gemini` or one from `[harnesses]`. |
+| `ah auth status` | Show the account of each agent without keys. |
+| `ah telemetry` | Summarize tools, tokens, caches, memory, hooks and delegations. |
+| `ah trace rebuild` | Fill the index of changed files from the logs of all agents. |
+| `ah capsule list` | List handoff capsules. `ah capsule delete ID` deletes one. |
 | `hub` | Interactive shell. Use `/switch gemini` or `/quit` in a Git worktree. |
 | `hub doctor [--json]` | Inspect permissions, SQLite, OTLP, tools, logs, search credentials and runtime capabilities without changing state. |
 | `hub init [--dry-run]` | Preview MCP, hook and OTLP snippets for all four harnesses. |
@@ -48,10 +70,10 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub stats` | Report usage, spans, dropped batches and logical vs allocated storage. |
 | `hub hook SessionStart` | Read a cached summary of the sessions in this repository or folder. Add `--all-projects` for all. PostToolUse and SessionEnd accept JSON on stdin. Kebab-case names such as `session-start` also work. |
 | `hub handoff "Fix the test" --session run1` | Persist a scrubbed handoff and print its ID. |
-| `hub attach --raw codex` | Start a wrapped native PTY. This opens a new terminal session. |
-| `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
+| `hub attach --raw codex` | The same as `ah codex` on a terminal. |
+| `hub mcp` | Serve five memory tools, five web/UI tools and delegation over stdio. |
 | `hub export` | Stream NDJSON. Add `--include-blobs` to include scrubbed bodies. |
-| `hub gc --days 30 --dry-run` | Preview archive expiry, orphan recovery, scratch cleanup and cache eviction. |
+| `hub gc --days 30 --dry-run` | Preview archive expiry, orphan recovery, scratch cleanup and cache eviction. Also works while the daemon and agents run. |
 | `hub gc --pack` | Move loose blobs into compressed groups inside `state.db` and rewrite groups that are mostly unused. |
 | `hub gc --vacuum --dry-run` | Estimate SQLite space requirements. Remove the dry-run flag to compact while the daemon is stopped. `--pack --vacuum` does both. |
 | `hub bench --mock` | Exercise all five scenarios with local browser doubles. |
@@ -96,10 +118,10 @@ Agenthub never installs or starts a LaunchAgent.
 
 ### Running isolated workloads
 
-Run from a project directory. The default Workspace policy denies network
-access on macOS. Grant egress with `hub --net allow` for a cloud harness.
+Run from a project directory. Agents have network access unless `--net deny` or
+`harness_network` says otherwise, and only their own folders of the home directory.
 Use absolute paths in `harness_read` and `harness_write` to grant specific
-tool directories. Build mode strips inherited credentials and limits
+tool directories to all agents. Build mode strips inherited credentials and limits
 networking to localhost by default.
 
 ```sh
@@ -128,8 +150,9 @@ The authoritative lease store is `$MEMCAGE_STATE_DIR/leases.db` (default
 `~/.cache/memcage` and honors `MEMCAGE_CACHE_DIR`. Stop archive writers
 before GC. Review `hub gc --dry-run` before removing the flag. The report
 separates expired blobs, verified orphans, scratch and shared cache entries.
-The 10 GiB LRU sweep skips locked entries. Dry runs may acquire locks and
-open existing stores. Use `doctor` for strictly read-only inspection.
+Expired blobs include files of at least seven days that nothing refers to, such as
+the pages behind old inspections. The 10 GiB LRU sweep skips locked entries. Dry
+runs change nothing and do not upgrade an older store.
 
 ### Configuration and privacy
 
@@ -140,11 +163,14 @@ create a default config. Override individual keys with `AGENTHUB_CONFIG_<KEY>`, 
 example `AGENTHUB_CONFIG_HARNESS_IDLE=600`. Keep credentials out of config.
 
 ```toml
-harness = "codex"
+harness = "claude"
 prune = false
 harness_idle = 600
+harness_mb = 3072 # memory limit of each agent
+max_agents = 3
+max_delegate_depth = 1
 harness_profile = "workspace"
-# harness_network = "allow"  # for a trusted cloud harness
+# harness_network = "deny"
 sandbox_network = "deny"
 otlp_port = 4318 # 0 picks a free port
 browser_network = "localhost" # use "allow" for remote browser navigation
@@ -172,8 +198,12 @@ a final argument, which can appear in local process listings. Gemini and
 OpenCode try ACP first. ACP permission requests default to cancellation.
 An MCP child of the interactive shell queues delegation until the end of the
 current turn. The shell saves the parent capsule before retiring its lease,
-runs the child, then resumes the parent with a scrubbed summary. A standalone
-server accepts a saved capsule and returns the result to its caller.
+runs the child, then resumes the parent with a scrubbed summary. Under `ah claude`
+and in a standalone server, the child runs next to its caller.
+
+`search_sessions` accepts `origin` (`claude`, `codex`, `gemini`, `opencode`,
+`delegate` or `otlp`), `project` (a folder) and `limit` (20 by default, 100 at most).
+Without `origin`, the agents take turns in the results.
 
 Ingest accepts OTLP HTTP JSON or Protobuf under `/v1/traces`, `/v1/logs` and
 `/v1/metrics` with a 4 MiB request limit. Default log discovery covers
@@ -225,8 +255,8 @@ including `blobs/dicts`, when backing up or restoring.
 
 ### Storage and upgrades
 
-Version 0.2.0 upgrades the archive to schema 8 on first open. **The upgrade
-is one-way: versions before 0.2.0 cannot open the archive afterwards.** Before
+Version 0.3.0 upgrades the archive to schema 9 on first open. **The upgrade
+is one-way: older versions cannot open the archive afterwards.** Before
 upgrading, stop the daemon and all `hub` sessions, copy the whole state
 directory and check that the copy opens. The upgrade runs in one transaction,
 refuses to start while an older version has the archive open, and leaves the
@@ -238,7 +268,8 @@ cp -c -R -p ~/.local/share/agenthub ~/agenthub-backup
 AGENTHUB_HOME=~/agenthub-backup hub stats        # with the old version
 ```
 
-To return to 0.1.1, restore this copy. After the upgrade, the daemon packs
+To return to the old version, restore this copy. Run `ah trace rebuild` once after
+the upgrade to fill the new tables from existing logs. The daemon packs
 existing blobs in small steps while it is idle. `hub gc --pack --vacuum` does it
 at once. Packing joins small blobs into groups of 256 KiB that compress about
 three times better than single files and take no extra blocks on disk. Every

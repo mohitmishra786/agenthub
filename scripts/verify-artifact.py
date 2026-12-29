@@ -11,6 +11,33 @@ import tempfile
 import time
 
 
+def agents(hub, home, env):
+    """Runs a stand-in for Claude Code with `ah`, in the sandbox, with both accounts."""
+    tools = home / "bin"
+    tools.mkdir()
+    ah = tools / "ah"
+    ah.symlink_to(hub.binary)
+    claude = tools / "claude"
+    claude.write_text('#!/bin/sh\necho "key=${ANTHROPIC_API_KEY:-none}"\n'
+                      'cat "$HOME/private" 2>/dev/null\nexit 0\n')
+    claude.chmod(0o700)
+    (home / "private").write_text("not for agents")
+    env = {**env, "PATH": f"{tools}:{env['PATH']}", "ANTHROPIC_API_KEY": "sk-ant-dummy"}
+
+    def run(*args):
+        return subprocess.check_output([ah, *args], cwd=home / "project", env=env,
+                                       stdin=subprocess.DEVNULL).decode().strip()
+
+    assert run("--version").split() == ["ah", hub("--version").decode().split()[1]]
+    assert run("claude") == "key=none"
+    assert run("claude", "--auth", "api") == "key=sk-ant-dummy"
+    memory = json.loads(run("telemetry", "--json"))["memory"]
+    assert {m["auth_mode"] for m in memory} == {"subscription", "api_key"}
+    assert json.loads(run("capsule", "list", "--json")) == []
+    assert json.loads(run("gc", "--dry-run"))["dry_run"]
+    print("Verified ah with both accounts, its sandbox and its telemetry")
+
+
 def verify(binary, home):
     state = home / "state"
     env = {
@@ -26,6 +53,7 @@ def verify(binary, home):
         event = event and json.dumps(event).encode()
         return subprocess.check_output([binary, *args], cwd=cwd, env=env, input=event)
 
+    hub.binary = binary
     print(hub("--version").decode().strip())
     assert json.loads(hub("doctor", "--json"))["ok"]
     assert not state.exists()
@@ -63,6 +91,9 @@ def verify(binary, home):
         samples = sorted(samples[1:])
         print(f"SessionStart {args[-1] if args else 'plain'} n=100 "
               f"p50={statistics.median(samples):.3f} ms p95={samples[94]:.3f} ms")
+
+    if sys.platform == "darwin":
+        agents(hub, home, env)
 
     logs = home / ".claude/projects/fixture"
     logs.mkdir(parents=True)

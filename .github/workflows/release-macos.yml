@@ -64,6 +64,9 @@ jobs:
       - run: cd dist && sha256sum --check "$ASSET.sha256"
       - name: Attach the binary to the release
         run: |
+          printf '%s\n' 'Install the binary as `hub` and link `ah` to it:' '' '```sh' \
+            "shasum -a 256 -c $ASSET.sha256" "install -m 755 $ASSET ~/.local/bin/hub" \
+            'ln -sf hub ~/.local/bin/ah' '```' > notes.md
           gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md --generate-notes
           gh release upload "$TAG" "dist/$ASSET" "dist/$ASSET.sha256" --clobber

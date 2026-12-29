@@ -55,6 +55,8 @@ fn learn(samples: &[Vec<u8>], size: usize) -> Result<Vec<u8>> {
 fn suitable(bytes: &[u8]) -> bool {
     (256..=16384).contains(&bytes.len()) && serde_json::from_slice::<Value>(bytes).is_ok()
 }
+/// Age at which a file that nothing refers to is deleted.
+const UNNAMED: Duration = Duration::from_secs(7 * 86_400);
 /// Steps of [`Store::maintain`]. Unused space in packed frames is always reclaimed.
 #[derive(Default, Clone, Copy)]
 pub struct Upkeep {
@@ -180,7 +182,12 @@ impl Store {
     /// Runs the requested steps while nobody else uses the store. Removes only known
     /// expired objects and protects any remaining references, including those
     /// carried by archived handoff capsules.
+    ///
+    /// With `plan.dry` it only reads, next to a daemon and running agents.
     pub fn maintain(&mut self, plan: Upkeep) -> Result<Value> {
+        if plan.dry {
+            return self.upkeep(plan);
+        }
         self.maintenance
             .try_lock()
             .context("stop the daemon and active sessions before garbage collection")?;
@@ -225,8 +232,8 @@ impl Store {
         }
         Ok(report)
     }
-    fn collect_expired(&mut self, days: Option<u32>, dry: bool) -> Result<usize> {
-        use rusqlite::TransactionBehavior;
+    /// Blobs that capsules are or refer to.
+    fn protected(&self) -> Result<HashSet<String>> {
         let mut protected = HashSet::new();
         if self
             .db
@@ -244,12 +251,31 @@ impl Store {
                 protected.extend(capsule.blob_refs);
             }
         }
+        Ok(protected)
+    }
+    fn collect_expired(&mut self, days: Option<u32>, dry: bool) -> Result<usize> {
+        use rusqlite::TransactionBehavior;
         let cutoff = days
             .map(|d| now() - 86400 * i64::from(d))
             .unwrap_or(i64::MIN);
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // One view of the database for all queries. Only a real run takes the write lock.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            if dry {
+                TransactionBehavior::Deferred
+            } else {
+                TransactionBehavior::Immediate
+            },
+        )?;
+        let mut kept = self.protected()?;
+        for row in tx
+            .prepare(
+                "SELECT blob FROM records WHERE ts IS NULL OR ts>=? UNION SELECT blob FROM cache WHERE expires>?",
+            )?
+            .query_map(params![cutoff, now()], |r| r.get::<_, String>(0))?
+        {
+            kept.insert(row?);
+        }
         let mut candidates = HashSet::new();
         for row in tx
             .prepare(
@@ -258,6 +284,17 @@ impl Store {
             .query_map(params![cutoff, now()], |r| r.get::<_, String>(0))?
         {
             candidates.insert(row?);
+        }
+        candidates.extend(self.unnamed()?);
+        candidates.retain(|id| !kept.contains(id));
+        ensure!(
+            candidates
+                .iter()
+                .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            "invalid content address"
+        );
+        if dry {
+            return Ok(candidates.len());
         }
         tx.execute(
             "DELETE FROM search WHERE rowid IN (SELECT id FROM records WHERE ts<?)",
@@ -268,33 +305,56 @@ impl Store {
         if days.is_some() {
             facts::expire(&tx, cutoff)?;
         }
-        for row in tx
-            .prepare("SELECT blob FROM records UNION SELECT blob FROM cache")?
-            .query_map([], |r| r.get::<_, String>(0))?
-        {
-            candidates.remove(&row?);
+        for id in &candidates {
+            tx.prepare_cached("DELETE FROM packed WHERE hash=unhex(?)")?
+                .execute([id])?;
         }
-        candidates.retain(|id| !protected.contains(id));
-        ensure!(
-            candidates
-                .iter()
-                .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())),
-            "invalid content address"
-        );
-        if !dry {
-            for id in &candidates {
-                tx.prepare_cached("DELETE FROM packed WHERE hash=unhex(?)")?
-                    .execute([id])?;
-            }
-            tx.commit()?;
-            for id in &candidates {
-                let path = self.blobs.join(id);
-                if path.try_exists()? {
-                    fs::remove_file(path)?;
-                }
+        tx.commit()?;
+        for id in &candidates {
+            let path = self.blobs.join(id);
+            if path.try_exists()? {
+                fs::remove_file(path)?;
             }
         }
         Ok(candidates.len())
+    }
+    /// Files that were written long ago. Nothing may refer to some of them, such as the
+    /// pages that older versions saved for each inspection.
+    fn unnamed(&self) -> Result<Vec<String>> {
+        let mut found = vec![];
+        for entry in fs::read_dir(&self.blobs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|n| n.len() == 64) else {
+                continue;
+            };
+            let old = match entry.metadata() {
+                Ok(m) => m.is_file() && m.modified()?.elapsed().is_ok_and(|age| age >= UNNAMED),
+                // Packed or deleted meanwhile.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            if old {
+                found.push(id.to_owned());
+            }
+        }
+        Ok(found)
+    }
+    /// Deletes a blob that nothing refers to. The caller holds the write lock.
+    pub fn discard(&self, id: &str) -> Result<()> {
+        ensure!(self.batching.get(), "discard needs a batch");
+        let used = self.protected()?.contains(id)
+            || self
+                .db
+                .prepare("SELECT 1 FROM records WHERE blob=?1 UNION ALL SELECT 1 FROM cache WHERE blob=?1")?
+                .exists([id])?;
+        if !used && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            match fs::remove_file(self.blobs.join(id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -338,6 +398,59 @@ mod tests {
         assert_eq!(gc(Some(1), true)?, 1);
         assert_eq!(gc(Some(1), false)?, 1);
         assert!(db.get(&id).is_err());
+        Ok(())
+    }
+    #[test]
+    fn a_preview_needs_no_lock_and_changes_nothing() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let mut daemon = Store::open(t.path())?;
+        let add = |db: &Store, offset, text: &str| {
+            db.append(Record {
+                source: "file",
+                offset,
+                origin: "claude",
+                session: "s",
+                tokens_in: 0,
+                tokens_out: 0,
+                observed: (0, 0),
+                truncated: false,
+                payload: &scrub(text),
+            })
+        };
+        add(&daemon, 1, "old")?;
+        daemon.db.execute("UPDATE records SET ts=0", [])?;
+        // A page of an inspection that nothing refers to, and a fresh one.
+        let page = |text: &str, days: u64| -> Result<String> {
+            let id = daemon.put(&scrub(text))?;
+            let file = fs::File::options()
+                .write(true)
+                .open(daemon.blobs.join(&id))?;
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 86_400))?;
+            Ok(id)
+        };
+        let (stale, fresh) = (page("stale page", 8)?, page("fresh page", 1)?);
+        let kept = page("kept page", 9)?;
+        daemon.cache("snapshot", &scrub("kept page"), 60)?;
+
+        let mut other = Store::open(t.path())?;
+        let plan = Upkeep {
+            days: Some(1),
+            dry: true,
+            pack: true,
+            vacuum: true,
+        };
+        // Also while another program writes.
+        daemon.db.execute_batch("BEGIN IMMEDIATE")?;
+        assert_eq!(other.maintain(plan)?["expired"], 2);
+        daemon.db.execute_batch("COMMIT")?;
+        let real = Upkeep { dry: false, ..plan };
+        let busy = other.maintain(real).unwrap_err().to_string();
+        assert!(busy.contains("stop the daemon"), "{busy}");
+        assert_eq!(daemon.stats()?["by_source"][0]["records"], 1);
+        drop(other);
+        assert_eq!(daemon.maintain(real)?["expired"], 2);
+        assert!(daemon.get(&stale).is_err());
+        assert!(daemon.get(&fresh).is_ok() && daemon.get(&kept).is_ok());
         Ok(())
     }
     #[test]

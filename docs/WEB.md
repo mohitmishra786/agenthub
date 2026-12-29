@@ -23,6 +23,12 @@ an image shows a fresh page and its refs need a new inspect. Inspect with
 page that loaded a document from elsewhere, such as an embedded frame, and then
 changed its own address needs an explicit URL. Ref IDs belong to the current document and can change after actions.
 
+After an action, `ui_act` returns the refs that changed and the visible text that
+appeared or went away. Text in live regions carries its role, such as
+`status: Saved`. Password fields are masked, and what was typed into one is hidden
+in all later output of the browser. A screenshot shows the page as it is, so a page
+that prints a password as text also prints it in the image.
+
 ## Browser isolation
 
 Each real launch needs macOS Seatbelt and a private GuiTier4 profile.
@@ -39,6 +45,11 @@ must match the requested address and port exactly.
 Moli uses a 400 MiB limit, 90-second idle lifetime, 25-context recycle and
 15-second HTTP/2 timeout. Chrome uses a 1.2 GB limit and 60-second idle
 lifetime. Switching between local and remote targets replaces the worker.
+Current versions of Chrome Headless Shell start a sandbox of their own for child
+processes. macOS refuses that inside Seatbelt, so they exit before they are ready,
+and `ui_inspect` reports `browser exited before CDP ready`. Agenthub does not
+disable Chrome's sandbox on its own. Moli is not affected.
+
 The default permits local browser navigation. Set the top-level option
 `browser_network = "allow"` for remote browser requests. URL, redirect and
 resolved-address checks still apply. Use a standalone `hub mcp` for browser

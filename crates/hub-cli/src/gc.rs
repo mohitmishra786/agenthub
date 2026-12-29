@@ -14,7 +14,12 @@ pub fn run(plan: Upkeep) -> Result<Value> {
     let dry = plan.dry;
     let cfg = Config::inspect(Config::location()?)?;
     let present = cfg.home.join("state.db").try_exists()?;
-    let archive = if present {
+    // A preview must not upgrade the store, which its daemon may still use.
+    let outdated = present && dry && !hub_store::Store::current(&cfg.home)?;
+    let archive = if outdated {
+        json!({"expired":0,"vacuum":{"requested":plan.vacuum,"skipped":true},
+            "pack":{"requested":plan.pack,"skipped":true}})
+    } else if present {
         hub_store::Store::open(&cfg.home)?.maintain(Upkeep {
             days: plan.days.or(cfg.retention_days),
             ..plan
@@ -28,7 +33,7 @@ pub fn run(plan: Upkeep) -> Result<Value> {
     let mut scratch = json!({"skipped":true});
     if path.join("leases.db").try_exists()? {
         let state = StateDir::open(path)?;
-        let mut leases = state.store()?;
+        let mut leases = hub_capsule::lease::registry()?;
         let report = reaper::sweep_orphans(&mut leases, DEFAULT_GRACE, dry)?;
         let keep = leases
             .list()?
@@ -55,7 +60,7 @@ pub fn run(plan: Upkeep) -> Result<Value> {
     Ok(
         json!({"dry_run":dry,"vacuum":archive["vacuum"],"pack":archive["pack"],
         "expired_blobs":archive["expired"],
-        "archive":{"skipped":!present,"expired_blobs":archive["expired"]},
+        "archive":{"skipped":!present||outdated,"needs_upgrade":outdated,"expired_blobs":archive["expired"]},
         "orphans":orphans,"scratch":scratch,"cache":cache}),
     )
 }

@@ -289,7 +289,12 @@ impl Job {
         }
         let program = binary(&self.command)?;
         let mut spec = spec(self, SandboxTier::NativeSeatbelt)?;
-        spec.read_only_paths.push(resolve(&program)?);
+        let program = resolve(&program)?;
+        // Chrome needs the files that are installed next to it.
+        spec.read_only_paths.push(match program.parent() {
+            Some(dir) if dir.join("icudtl.dat").is_file() => dir.into(),
+            _ => program,
+        });
         if cfg.mock_browser {
             spec.read_only_paths.push(resolve(&env::current_exe()?)?);
         }

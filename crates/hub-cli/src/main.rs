@@ -117,6 +117,11 @@ enum Command {
         #[arg(long, default_value = "manual")]
         session: String,
     },
+    /// List or delete handoff capsules.
+    Capsule {
+        #[command(subcommand)]
+        command: CapsuleCommand,
+    },
     /// Open a wrapped native harness terminal.
     Attach {
         #[arg(long, required = true)]
@@ -180,6 +185,20 @@ enum AuthCommand {
     Status {
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+enum CapsuleCommand {
+    /// Show all capsules, the latest first.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete capsules by their IDs, or at least the first 6 characters of them.
+    Delete {
+        #[arg(required = true)]
+        key: Vec<String>,
     },
 }
 
@@ -489,6 +508,24 @@ fn main() -> anyhow::Result<ExitCode> {
                 false
             )?
         ),
+        Some(Command::Capsule { command }) => {
+            let db = hub_store::Store::open(&Config::load()?.home)?;
+            match command {
+                CapsuleCommand::List { json } => {
+                    let all = hub_capsule::list(&db)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&all)?);
+                    } else {
+                        telemetry::capsules(&all);
+                    }
+                }
+                CapsuleCommand::Delete { key } => {
+                    for key in key {
+                        println!("deleted {}", hub_capsule::delete(&db, &key)?);
+                    }
+                }
+            }
+        }
         Some(Command::Attach { harness, .. }) => {
             let cfg = configured()?;
             let agent = launch::Agent {

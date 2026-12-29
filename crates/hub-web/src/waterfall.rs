@@ -239,7 +239,7 @@ impl Engine {
                 let text = w.cdp.eval("document.body.innerText").await?;
                 let text = text.as_str().context("no page text")?;
                 ensure!(!text.trim().is_empty(), "empty rendered page");
-                Ok(json!({"text":clean(text),"tier":format!("{:?}",w.mode)}))
+                Ok(json!({"text":clean(&w.cdp.conceal(text)),"tier":format!("{:?}",w.mode)}))
             }
             "ui_inspect" => a11y::inspect(&mut w.cdp, cfg).await,
             "ui_act" => {

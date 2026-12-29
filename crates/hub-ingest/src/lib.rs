@@ -193,8 +193,11 @@ pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
             .await
             {
                 Ok(Ok(done)) => done,
-                _ => {
-                    eprintln!("log scan failed");
+                other => {
+                    match other {
+                        Ok(Err(e)) => eprintln!("log scan failed: {e:#}"),
+                        _ => eprintln!("log scan failed"),
+                    }
                     true
                 }
             };

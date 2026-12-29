@@ -49,8 +49,39 @@ fn exact(body: &str, needle: &str) -> bool {
     })
 }
 
+/// Which records a search returns.
+#[derive(Debug, Clone, Default)]
+pub struct Scope<'a> {
+    /// `claude`, `codex`, `gemini`, `opencode`, `delegate` or `otlp`.
+    pub origin: Option<&'a str>,
+    /// Identifier of the project that a session belongs to.
+    pub project: Option<&'a str>,
+    /// Number of results, at most 100.
+    pub limit: usize,
+}
+pub const ORIGINS: [&str; 6] = ["claude", "codex", "gemini", "opencode", "delegate", "otlp"];
+
 impl Store {
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Value>> {
+        self.search_in(
+            text,
+            &Scope {
+                limit,
+                ..Default::default()
+            },
+        )
+    }
+    /// The best records, with exact spellings first. Harnesses take turns, so that one
+    /// with many sessions does not hide the others, and so do sessions after three
+    /// records. Telemetry comes last, because it only repeats what logs say.
+    pub fn search_in(&self, text: &str, scope: &Scope) -> Result<Vec<Value>> {
+        if let Some(origin) = scope.origin {
+            ensure!(
+                ORIGINS.contains(&origin),
+                "unknown origin, use one of {}",
+                ORIGINS.join(", ")
+            );
+        }
         let clean = scrub(text);
         let needle = clean.as_str().trim();
         let tokens = query(needle);
@@ -64,17 +95,32 @@ impl Store {
             tokens
         };
         let mut stmt = self.db.prepare(
-            "SELECT session,origin,blob,ts FROM search JOIN records ON records.id=search.rowid
-             WHERE search MATCH ?1
-             ORDER BY hub_exact(search.body,?2) DESC, bm25(search,4.0,1.0), records.id
+            "WITH hits AS MATERIALIZED (
+               SELECT rowid AS id,hub_exact(body,?2) AS exact,bm25(search,4.0,1.0) AS score
+               FROM search WHERE search MATCH ?1),
+             found AS (
+               SELECT hits.*,session,blob,ts,origin,origin LIKE 'otlp/%' AS otlp,
+                 row_number() OVER (PARTITION BY exact,session ORDER BY score,hits.id) AS nth
+               FROM hits JOIN records USING(id)
+               WHERE (?4 IS NULL OR origin=?4 OR (?4='otlp' AND origin LIKE 'otlp/%'))
+                 AND (?5 IS NULL OR session IN (
+                   SELECT session FROM session_info WHERE project=?5
+                   UNION SELECT session FROM cards WHERE project=?5)))
+             SELECT session,origin,blob,ts FROM found
+             ORDER BY exact DESC,otlp,
+               row_number() OVER (PARTITION BY exact,origin ORDER BY (nth-1)/3,score,id),score,id
              LIMIT ?3",
         )?;
-        let results = stmt.query_map(params![q, needle, limit.min(100) as i64], |r| {
-            Ok(json!({
-                "session":r.get::<_,String>(0)?,"origin":r.get::<_,String>(1)?,
-                "blob":r.get::<_,String>(2)?,"timestamp":r.get::<_,Option<i64>>(3)?
-            }))
-        })?;
+        let limit = scope.limit.clamp(1, 100) as i64;
+        let results = stmt.query_map(
+            params![q, needle, limit, scope.origin, scope.project],
+            |r| {
+                Ok(json!({
+                    "session":r.get::<_,String>(0)?,"origin":r.get::<_,String>(1)?,
+                    "blob":r.get::<_,String>(2)?,"timestamp":r.get::<_,Option<i64>>(3)?
+                }))
+            },
+        )?;
         Ok(results.collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -128,6 +174,70 @@ mod tests {
     #[test]
     fn compiler_code() -> Result<()> {
         rank("E0425", "e0425 E0425_more ")
+    }
+    #[test]
+    fn harnesses_and_sessions_take_turns() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let db = Store::open(t.path())?;
+        let mut offset = 0;
+        let mut add = |origin: &str, session: &str, count: usize| -> Result<()> {
+            for _ in 0..count {
+                offset += 1;
+                // Longer texts rank lower.
+                let text = format!("needle {} {offset}", "filler ".repeat(offset as usize));
+                db.append(Record {
+                    source: "log",
+                    offset,
+                    origin,
+                    session,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    observed: (0, 0),
+                    truncated: false,
+                    payload: &scrub(&text),
+                })?;
+            }
+            Ok(())
+        };
+        add("otlp/logs", "otlp", 3)?;
+        add("claude", "busy", 60)?;
+        add("claude", "other", 1)?;
+        add("codex", "c", 2)?;
+        add("opencode", "o", 1)?;
+        db.session_project("c", "codex", "p")?;
+        db.session_project("o", "opencode", "p")?;
+        let find = |scope: Scope| -> Result<Vec<String>> {
+            let found = db.search_in("needle", &scope)?;
+            Ok(found
+                .iter()
+                .map(|v| v["session"].as_str().unwrap().to_owned())
+                .collect())
+        };
+        let all = |limit| Scope {
+            limit,
+            ..Default::default()
+        };
+        assert_eq!(
+            find(all(7))?,
+            ["busy", "c", "o", "busy", "c", "busy", "other"]
+        );
+        assert_eq!(find(all(1000))?.len(), 67);
+        assert_eq!(find(all(1000))?[64..], ["otlp", "otlp", "otlp"]);
+        let only = |origin| Scope {
+            origin: Some(origin),
+            ..all(20)
+        };
+        assert_eq!(find(only("codex"))?, ["c", "c"]);
+        assert_eq!(find(only("otlp"))?.len(), 3);
+        assert_eq!(find(only("gemini"))?.len(), 0);
+        assert!(find(only("cursor")).is_err());
+        let project = |project| Scope {
+            project: Some(project),
+            ..all(20)
+        };
+        assert_eq!(find(project("p"))?, ["c", "o", "c"]);
+        assert!(find(project("q"))?.is_empty());
+        Ok(())
     }
     #[test]
     fn existing_fts_rows_survive_upgrade() -> Result<()> {

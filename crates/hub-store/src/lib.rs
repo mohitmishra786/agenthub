@@ -8,6 +8,7 @@ mod facts;
 pub use facts::{ModelUsage, Run, RunEnd, ToolCall, millis};
 mod pack;
 mod search;
+pub use search::{ORIGINS, Scope};
 mod space;
 mod spans;
 use anyhow::{Context, Result, ensure};
@@ -20,7 +21,7 @@ use std::{
     fs,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub use rusqlite;
@@ -93,7 +94,30 @@ fn alone(maintenance: &fs::File) -> Result<()> {
     }
     Ok(())
 }
+/// Longest wait for other programs that write.
+const PATIENCE: Duration = Duration::from_secs(15);
+/// Waits for the write lock with short steps. The steps of `busy_timeout` grow to 100 ms
+/// and miss the gaps between the batches of a busy daemon again and again.
+fn wait_for_others(db: &mut Connection) -> rusqlite::Result<()> {
+    thread_local!(static SINCE: Cell<Option<Instant>> = const { Cell::new(None) });
+    db.busy_handler(Some(|attempt| {
+        if attempt == 0 {
+            SINCE.set(Some(Instant::now()));
+        }
+        std::thread::sleep(Duration::from_millis(if attempt < 10 { 1 } else { 4 }));
+        SINCE.get().is_some_and(|t| t.elapsed() < PATIENCE)
+    }))
+}
 impl Store {
+    /// Whether the store has the layout of this version, without changing it.
+    pub fn current(home: &Path) -> Result<bool> {
+        let mut db = Connection::open_with_flags(
+            home.join("state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        wait_for_others(&mut db)?;
+        Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == VERSION)
+    }
     pub fn open(home: &Path) -> Result<Self> {
         private_dir(home)?;
         // Creating or upgrading the database takes several steps, and SQLite does
@@ -122,8 +146,8 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         }
-        let db = Connection::open(p)?;
-        db.busy_timeout(Duration::from_secs(3))?;
+        let mut db = Connection::open(p)?;
+        wait_for_others(&mut db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024;")?;
         if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
             db.execute_batch(include_str!("schema.sql"))?;
@@ -176,6 +200,7 @@ impl Store {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let start = Instant::now();
         self.unsynced.set(false);
         self.batching.set(true);
         let result = run();
@@ -186,6 +211,11 @@ impl Store {
             fs::File::open(&self.blobs)?.sync_all()?;
         }
         tx.commit()?;
+        // Let others write between long batches.
+        let held = start.elapsed();
+        if held > Duration::from_millis(20) {
+            std::thread::sleep((held / 8).min(Duration::from_millis(25)));
+        }
         Ok(value)
     }
     fn atomically<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -247,11 +277,11 @@ impl Store {
         }
         file?;
         // It may have been packed after a query began that is still open here.
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             self.blobs.with_file_name("state.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        db.busy_timeout(Duration::from_secs(3))?;
+        wait_for_others(&mut db)?;
         self.packed(&db, id)?.context("missing from the archive")
     }
     pub fn checkpoint(&self, source: &str) -> Result<i64> {

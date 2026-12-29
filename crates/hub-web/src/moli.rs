@@ -70,6 +70,8 @@ pub struct Cdp {
     session: Option<String>,
     cfg: Arc<Config>,
     allow_local: Arc<std::sync::atomic::AtomicBool>,
+    /// Passwords that were typed. A page may show them at any later time.
+    pub(crate) secrets: Vec<String>,
 }
 impl Cdp {
     pub async fn connect(cfg: Arc<Config>, ws: &str) -> Result<Self> {
@@ -128,6 +130,7 @@ impl Cdp {
             session: None,
             cfg,
             allow_local,
+            secrets: vec![],
         })
     }
     pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value> {

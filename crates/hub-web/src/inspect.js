@@ -8,6 +8,10 @@
       e.labels?.[0]?.textContent || e.innerText || e.getAttribute('title') || '';
     return '@e' + (i+1) + ' ' + (e.getAttribute('role') || e.tagName.toLowerCase()) +
       ' ' + name.trim().replace(/\s+/g,' ').slice(0,100) + (e.disabled ? ' disabled' : '') +
-      (e.checked ? ' checked' : '');
+      (e.checked ? ' checked' : '') +
+      ['expanded','selected','pressed','checked','invalid','busy','current'].map(state => {
+        const value = e.getAttribute('aria-' + state);
+        return !value || value === 'false' && state !== 'expanded' ? '' : ' ' + state + '=' + value.slice(0,20);
+      }).join('');
   });
 })()

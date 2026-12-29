@@ -15,6 +15,9 @@
       setter.call(el,action.value);
       el.dispatchEvent(new Event('input',{bubbles:true}));
       el.dispatchEvent(new Event('change',{bubbles:true}));
+      // The page may show this value elsewhere, so the caller has to hide it.
+      if (el.matches('[type=password],[autocomplete^="cc-"],[autocomplete="one-time-code"],[data-sensitive]'))
+        return 'secret';
       break;
     }
     case 'drag': {

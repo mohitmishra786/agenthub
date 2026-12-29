@@ -419,6 +419,31 @@ pub fn print(v: &Value) {
         );
     }
 }
+/// Lists handoff capsules.
+pub fn capsules(all: &[Value]) {
+    if all.is_empty() {
+        println!("There are no capsules.");
+    }
+    for c in all {
+        let text = |key: &str| c[key].as_str().unwrap_or_default();
+        let hours = (millis() / 1000 - c["timestamp"].as_i64().unwrap_or(0)).max(0) / 3600;
+        let age = match hours {
+            0..48 => format!("{hours} h"),
+            _ => format!("{} d", hours / 24),
+        };
+        let goal: String = text("goal").replace('\n', " ").chars().take(80).collect();
+        println!(
+            "{}  {age:>5}  {:<20.20}  {}{goal}",
+            &text("id")[..12],
+            text("session"),
+            if c["partial"] == true {
+                "(partial) "
+            } else {
+                ""
+            },
+        );
+    }
+}
 fn table(title: &str, rows: &Value, columns: &[(&str, &str)]) {
     const LIMIT: usize = 25;
     let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {

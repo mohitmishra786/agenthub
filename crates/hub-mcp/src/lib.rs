@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use hub_acp::relay::{Call, Service};
 use hub_hook::Scope;
 use hub_schema::Config;
-use hub_store::Store;
+use hub_store::{Scope as Search, Store};
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
 use serde_json::{Value, json};
 use std::{
@@ -40,7 +40,7 @@ pub fn tools() -> Vec<Tool> {
     let integer = json!({"type":"integer"});
     [
         ("trace_for_files","Find sessions by path and optional line range",json!({"files":{"type":"array","items":string},"repo":string,"start":integer,"end":integer,"rev":string}),"files"),
-        ("search_sessions","Search archived sessions",json!({"query":string}),"query"),
+        ("search_sessions","Search archived sessions",json!({"query":string,"origin":{"enum":hub_store::ORIGINS},"project":{"type":"string","description":"Folder"},"limit":{"type":"integer","maximum":100}}),"query"),
         ("read_blob","Read scrubbed evidence",json!({"id":string}),"id"),
         ("capsule_read","Read a handoff",json!({"id":string}),"id"),
         ("capsule_write","Save a handoff",json!({"capsule":{"type":"object"},"session":string}),"capsule"),
@@ -76,7 +76,36 @@ pub fn memory(cfg: &Config, root: &Path, name: &str, v: &Value) -> Result<Value>
             }
             json!(edges)
         }
-        "search_sessions" => json!(db.search(str_arg("query")?, 20)?),
+        "search_sessions" => {
+            let text = |key: &str| match &v[key] {
+                Value::Null => Ok(None),
+                other => other
+                    .as_str()
+                    .map(Some)
+                    .with_context(|| format!("{key} must be text")),
+            };
+            // The identifier of a repository also works, as in `trace_for_files`.
+            let project = text("project")?.map(|p| {
+                let id = p.len() == 16 && p.bytes().all(|b| b.is_ascii_hexdigit());
+                if id && !root.join(p).exists() {
+                    p.to_owned()
+                } else {
+                    hub_trace::repo(&root.join(p))
+                }
+            });
+            let limit = match &v["limit"] {
+                Value::Null => 20,
+                n => n.as_u64().context("limit must be a positive number")?,
+            };
+            json!(db.search_in(
+                str_arg("query")?,
+                &Search {
+                    origin: text("origin")?,
+                    project: project.as_deref(),
+                    limit: limit.min(100) as usize,
+                }
+            )?)
+        }
         "read_blob" => json!(String::from_utf8(db.get(str_arg("id")?)?)?),
         "capsule_read" => json!(hub_capsule::read(&db, str_arg("id")?)?),
         "capsule_write" => {

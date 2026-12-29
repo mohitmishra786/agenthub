@@ -18,7 +18,7 @@ This system replaces that chaos with **two lean Rust assistants**:
 
 2. **`agenthub` (Repo 2 — The Shared Brain, Flight Recorder & Fast Eyes)**
    * Imports `memcage` as a normal versioned Rust dependency.
-   * **One Active Harness at a Time (Hibernate-to-Capsule):** Keeps only one agent resident. Switching harnesses or hitting idle/yellow memory pressure snapshots a deterministic **Handoff Capsule** (goal, `jj`/Git diff, last test error, dead-ends) and terminates the idle agent—reclaiming **500 MB–2 GB** immediately.
+   * **Few Agents, Hibernate-to-Capsule:** At most three agents of 3 GB run at once, and the shell keeps one of its own. Switching harnesses or hitting idle/yellow memory pressure snapshots a deterministic **Handoff Capsule** (goal, `jj`/Git diff, last test error, dead-ends) and terminates the idle agent—reclaiming **500 MB–2 GB** immediately.
    * **Code-Anchored Flight Recorder:** Scrubs secrets at ingest, archives lossless raw dumps in BLAKE3 Zstd blobs, and indexes work by `(repo, file_path, line_range, vcs_rev)` in SQLite WAL + FTS5. A sub-5 ms `SessionStart` hook injects a ~300-token table of contents; deep proof is pulled on demand via MCP.
    * **5-Tier Web & UI Escalator (Zero Playwright/Node):** Climbs the cheapest possible ladder—Search API → Rust HTTP/Markdown → Moli Headless JS → Moli On-Demand Paint → Ephemeral `chrome-headless-shell`.
 
@@ -137,9 +137,16 @@ memcage cannot measure footprints or pressure on Linux. There, process groups,
 identity checks, idle limits, cancellation and recovery work without Mach or
 Seatbelt. Real GUI launches require Seatbelt.
 
-The Workspace profile defaults to denied networking and permits trusted
-hooks to reach hub state. Build and GuiTier4 default to loopback. Neither
-can read hub state, credential trees or the authoritative lease database.
+Each harness has a preset (`hub-capsule/src/preset.rs`) on top of the Workspace
+profile: its project, its own folders and its installation, with network access.
+Rules that memcage cannot express are appended to its policy there. Build and
+GuiTier4 default to loopback. None of them can read hub state, credential trees or
+the authoritative lease database.
+
+MCP servers and hooks inside an agent reach the hub through a Unix socket below
+`/private/tmp`, which belongs to the `ah` process that started the agent. A random
+token in `AGENTHUB_RELAY` protects it. The relay runs the tools with the network
+setting, account and delegation depth of that agent.
 Remote navigation needs an explicit browser grant. Moli must advertise
 `--host` before launch. Both CDP listeners use ephemeral IPv4 loopback
 ports and returned endpoints must match. Browser watchdog TTLs run alongside
@@ -171,7 +178,9 @@ only protect pruning.
 The version 6 migration projects scrubbed content into two bounded FTS5
 columns (1,536 literal bytes and 512 expansion bytes). The version 7 migration
 records the initial vendor inventory, historical boundaries and pending
-OpenCode rows. Both retain the original archive and progress records.
+OpenCode rows. Both retain the original archive and progress records. The version 9
+migration adds tables for tool calls, model usage, accounts, runs and timings, and
+the origin and time of trace edges.
 OpenCode reads a private DB/WAL pair and creates its own SHM. Only the
 agenthub database is eligible for checkpoint or vacuum. SQLite uses a
 1 MiB page cache per connection and ingest discards oversized batch buffers.
@@ -188,6 +197,12 @@ run removes the duplicates. Readers look for the file first and then in the
 index. `hub gc` drops frames without live blobs, and `--pack` rewrites those that
 are mostly unused. After each slice, the daemon returns freed memory to the
 system, because the allocator of macOS would keep it.
+
+Several programs write to the store at once. Every transaction that writes takes
+the write lock at its start and holds it for about 100 ms at most. After a long one,
+the writer pauses for an eighth of that time, and the others try every 4 ms for up
+to 15 seconds. The timeout of SQLite sleeps for up to 100 ms between attempts and
+could miss every gap of a busy daemon.
 
 Dictionary training calls the fastCover trainer with a small table (`f = 18`)
 and at most 2 MiB of samples. The defaults of Zstd allocate tens of megabytes of

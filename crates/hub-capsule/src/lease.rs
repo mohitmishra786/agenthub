@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use hub_schema::{Config, now};
 use hub_store::{Run, RunEnd, Store, rusqlite::params};
 use memcage_core::{
-    CriticalPressureAction, HardLimitAction, LeaseEnd, LeaseHandle, MachineProfile, MemoryBudget,
-    PressureLevel, WatchdogCallback,
+    CriticalPressureAction, HardLimitAction, LeaseEnd, LeaseHandle, MachineProfile, MemcageError,
+    MemoryBudget, PressureLevel, WatchdogCallback,
 };
 use memcage_lease::{
     process::{self, ProcessId},
@@ -41,8 +41,24 @@ pub const IDLE_WARNING: Duration = Duration::from_secs(30);
 /// Longest wait for the capsule of an agent that has already ended.
 const CAPSULE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The leases of this machine. Two programs that start at the same time can both find a
+/// new database there, and memcage 0.1.1 does not wait while the other one sets it up.
+pub fn registry() -> Result<SqliteStore> {
+    let state = StateDir::open(StateDir::default_path()?)?;
+    let start = Instant::now();
+    loop {
+        match state.store() {
+            Err(MemcageError::Storage(e))
+                if e.contains("locked") && start.elapsed() < Duration::from_secs(15) =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            store => return Ok(store?),
+        }
+    }
+}
 pub fn recover(home: &Path) -> Result<()> {
-    let mut store = StateDir::open(StateDir::default_path()?)?.store()?;
+    let mut store = registry()?;
     let report = reaper::sweep_orphans(&mut store, DEFAULT_GRACE, false)?;
     if !report.unverified.is_empty() {
         eprintln!(
@@ -177,7 +193,7 @@ impl Job {
         budget.validate(MachineProfile::from_total_mb(
             cfg.machine_gb.saturating_mul(1024),
         ))?;
-        let mut store = StateDir::open(StateDir::default_path()?)?.store()?;
+        let mut store = registry()?;
         let hub = Store::open(&cfg.home)?;
         let (mut helper, pending) = self.hold()?;
         let mut group = match streams {
@@ -241,7 +257,7 @@ impl Job {
             let (tx, rx) = oneshot::channel();
             let home = cfg.home.clone();
             let (key, label) = (id.clone(), self.label);
-            let mut running = StateDir::open(StateDir::default_path()?)?.store()?;
+            let mut running = registry()?;
             let worker = thread::Builder::new()
                 .name("hub-supervisor".into())
                 .spawn(move || {
