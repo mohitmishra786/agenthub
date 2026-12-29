@@ -6,6 +6,7 @@ pub mod gemini;
 pub mod opencode;
 mod opencode_copy;
 pub mod pruner;
+pub mod shorten;
 use hub_redact::Scrubbed;
 use hub_schema::HarnessKind;
 use serde_json::Value;

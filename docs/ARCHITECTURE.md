@@ -158,7 +158,7 @@ orphans through memcage. GC also handles abandoned scratch, unlocked build
 caches above 10 GiB and expired archive data. Legacy hub lease entries
 only protect pruning.
 
-### Archive and ingest in agenthub v0.1.1
+### Archive and ingest
 
 The version 6 migration projects scrubbed content into two bounded FTS5
 columns (1,536 literal bytes and 512 expansion bytes). The version 7 migration
@@ -168,6 +168,30 @@ OpenCode reads a private DB/WAL pair and creates its own SHM. Only the
 agenthub database is eligible for checkpoint or vacuum. SQLite uses a
 1 MiB page cache per connection and ingest discards oversized batch buffers.
 A burst can trigger an opportunistic WAL truncate without waiting for readers.
+
+The version 8 migration adds `pack_frames` and `packed`. A new blob is written
+as a file first, so ingest never waits for compression of a group. When nothing
+new arrives, the daemon packs files of up to 256 KiB in slices of one second. It
+collects blobs in record order into frames of 256 KiB, compresses them with
+Zstd level 3, decompresses each frame again and checks every BLAKE3 hash. The
+frames are committed with full synchronization, and only then are the files
+deleted. A crash at any step leaves a file, a packed copy or both, and the next
+run removes the duplicates. Readers look for the file first and then in the
+index. `hub gc` drops frames without live blobs, and `--pack` rewrites those that
+are mostly unused.
+
+Dictionary training calls the fastCover trainer with a small table (`f = 18`)
+and at most 2 MiB of samples. The defaults of Zstd allocate tens of megabytes of
+working memory for the same ratio, which was the peak of the daemon.
+
+`hub-adapters::shorten` handles records above 4 MiB. It copies the JSON as a
+stream, keeps the structure and all numbers, and shortens long strings. Each
+string is redacted before it is cut, and the word at the cut is dropped, so that
+half of a secret cannot pass as ordinary text.
+
+OTLP spans carry the tokens that a harness reports about itself. The same usage
+is in its log, so records from the four known harnesses keep them in
+`observed_in` and `observed_out` and only the log counts.
 
 ### Flow A: 16 GB Hibernate-to-Capsule (Switching Harnesses)
 
@@ -253,8 +277,8 @@ agenthub/
 ### On-Disk Storage Layout
 ```text
 ~/.local/share/agenthub/         # chmod 0700
-├── state.db                     # SQLite WAL + FTS5 (spans, traces, capsules, URL cache, pruning interlocks)
-├── blobs/                       # BLAKE3 Zstd cold archive (raw dumps, full DOM spills)
+├── state.db                     # SQLite WAL + FTS5 (packed blobs, spans, traces, capsules, URL cache)
+├── blobs/                       # BLAKE3 Zstd files: new blobs and those above 256 KiB
 │   └── dicts/                   # Versioned Zstd JSON dictionaries
 └── config.toml                  # 16 GB profile, API key refs (env/Keychain), harness paths
 

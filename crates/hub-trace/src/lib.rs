@@ -41,8 +41,7 @@ pub fn diff(root: &Path) -> Result<String> {
     )?))
 }
 pub fn init(s: &Store) -> Result<()> {
-    s.db.execute_batch("CREATE TABLE IF NOT EXISTS edges(repo TEXT,path TEXT,lo INTEGER,hi INTEGER,rev TEXT,session TEXT,PRIMARY KEY(repo,path,rev,lo,hi,session));
-    CREATE TABLE IF NOT EXISTS cards(session TEXT PRIMARY KEY,summary TEXT,updated INTEGER,error TEXT);")?;
+    s.db.execute_batch("CREATE TABLE IF NOT EXISTS edges(repo TEXT,path TEXT,lo INTEGER,hi INTEGER,rev TEXT,session TEXT,PRIMARY KEY(repo,path,rev,lo,hi,session));")?;
     Ok(())
 }
 pub fn record(s: &Store, e: &AgentTraceEdge) -> Result<()> {

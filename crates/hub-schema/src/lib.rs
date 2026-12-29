@@ -169,6 +169,8 @@ pub struct Config {
     pub harness_read: Vec<PathBuf>,
     pub harness_write: Vec<PathBuf>,
     pub logs: Logs,
+    /// Port for telemetry on 127.0.0.1. Zero picks a free one.
+    pub otlp_port: u16,
     pub prune: bool,
     pub retention_days: Option<u32>,
     pub machine_gb: u64,
@@ -206,6 +208,7 @@ impl Default for Config {
             harness_read: vec![],
             harness_write: vec![],
             logs: Logs::default(),
+            otlp_port: 4318,
             prune: false,
             retention_days: None,
             machine_gb: 16,

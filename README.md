@@ -42,7 +42,7 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub doctor [--json]` | Inspect permissions, SQLite, OTLP, tools, logs, search credentials and runtime capabilities without changing state. |
 | `hub init [--dry-run]` | Preview MCP, hook and OTLP snippets for all four harnesses. |
 | `hub init --write ./snippets` | Create six vendor snippets and an optional LaunchAgent plist in a review directory. |
-| `hub daemon` | Listen on `127.0.0.1:4318` and poll local vendor logs. |
+| `hub daemon` | Listen on `127.0.0.1:4318` (`otlp_port`), poll local vendor logs and pack the archive when idle. |
 | `hub daemon --once --dry-run` | Archive and report eligible JSONL files without removing them. |
 | `hub daemon --once --prune` | Remove eligible JSONL files after verifying every archived record. |
 | `hub stats` | Report usage, spans, dropped batches and logical vs allocated storage. |
@@ -52,7 +52,8 @@ CMake, Clang and Perl. Production browser binaries are installed separately.
 | `hub mcp` | Serve five memory tools, five web/UI tools and sequential delegation over stdio. |
 | `hub export` | Stream NDJSON. Add `--include-blobs` to include scrubbed bodies. |
 | `hub gc --days 30 --dry-run` | Preview archive expiry, orphan recovery, scratch cleanup and cache eviction. |
-| `hub gc --vacuum --dry-run` | Estimate SQLite space requirements. Remove the dry-run flag to compact while the daemon is stopped. |
+| `hub gc --pack` | Move loose blobs into compressed groups inside `state.db` and rewrite groups that are mostly unused. |
+| `hub gc --vacuum --dry-run` | Estimate SQLite space requirements. Remove the dry-run flag to compact while the daemon is stopped. `--pack --vacuum` does both. |
 | `hub bench --mock` | Exercise all five scenarios with local browser doubles. |
 
 See the [browser guide](docs/WEB.md) and [benchmark guide](benches/README.md).
@@ -143,6 +144,7 @@ harness_idle = 600
 harness_profile = "workspace"
 # harness_network = "allow"  # for a trusted cloud harness
 sandbox_network = "deny"
+otlp_port = 4318 # 0 picks a free port
 browser_network = "localhost" # use "allow" for remote browser navigation
 moli_idle = 90
 chrome_idle = 60
@@ -184,6 +186,10 @@ OpenCode ingest supports the `session_message` and the older `message` layout.
 The daemon gives each harness a one-second turn and reads recent logs first.
 Input tokens include cache reads and writes. Output tokens include reasoning.
 Usage that a vendor repeats for one response counts once.
+The logs of Claude, Codex, Gemini and OpenCode are the source of truth for
+their tokens. When these tools also send OTLP, `hub stats` shows what they
+reported as `observed_tokens_in` and `observed_tokens_out`, outside the totals.
+Other OTLP services count normally, and a span that arrives twice counts once.
 On the first inventory per enabled vendor, the default history window is seven
 days. `backfill_days = 0` includes all history. `tail_only = true` skips the
 existing prefix. Overrides use the names claude, codex, gemini and opencode.
@@ -198,7 +204,11 @@ available. Ordinary copies are limited to 256 MiB per pair. SQLite rebuilds
 SHM privately. Unstable snapshots are retried and an unsuccessful scan leaves
 the original cursor in place. Unknown vendor schemas can cause records to be skipped. Check `hub stats` and inspect a scrubbed export before enabling pruning.
 
-Archival is lossless after redaction. Secret detection is heuristic. Review
+Archival is lossless after redaction, except for single records above 4 MiB.
+Their long texts are shortened while they are read, at word boundaries and
+after redaction, with a marker that gives the original size. Tokens, times and
+identifiers are kept, the record is marked `truncated`, and its log is never
+pruned. Secret detection is heuristic. Review
 exports before sharing them. Pruning defaults off, requires a complete JSONL
 file at least ten minutes old, and skips files while leases are registered.
 Torn lines wait for a newline. A complete corrupt record advances the cursor
@@ -213,8 +223,27 @@ including `blobs/dicts`, when backing up or restoring.
 
 ### Storage and upgrades
 
-Version 0.1.1 rebuilds the search index transactionally on first open.
-Keep spare disk space for migration. Indexing keeps up to 1,536 UTF-8 bytes
+Version 0.2.0 upgrades the archive to schema 8 on first open. **The upgrade
+is one-way: versions before 0.2.0 cannot open the archive afterwards.** Before
+upgrading, stop the daemon and all `hub` sessions, copy the whole state
+directory and check that the copy opens. The upgrade runs in one transaction,
+refuses to start while an older version has the archive open, and leaves the
+old archive untouched if it fails.
+
+```sh
+launchctl bootout gui/$(id -u)/agenthub.launchd  # if the LaunchAgent is loaded
+cp -c -R -p ~/.local/share/agenthub ~/agenthub-backup
+AGENTHUB_HOME=~/agenthub-backup hub stats        # with the old version
+```
+
+To return to 0.1.1, restore this copy. After the upgrade, the daemon packs
+existing blobs in small steps while it is idle. `hub gc --pack --vacuum` does it
+at once. Packing joins small blobs into groups of 256 KiB that compress about
+three times better than single files and take no extra blocks on disk. Every
+group is decompressed and every hash in it checked before the loose files are
+removed. Larger blobs stay files in `blobs/`.
+
+Indexing keeps up to 1,536 UTF-8 bytes
 of literals and 512 bytes of expanded terms per record. Paths, identifiers
 and errors get priority. Search can miss words outside this excerpt.
 The full redacted payload remains available through the CAS.

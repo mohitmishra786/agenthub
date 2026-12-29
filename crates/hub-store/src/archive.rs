@@ -4,9 +4,70 @@ use super::*;
 use std::{collections::HashSet, io::Write};
 const MAGIC: &[u8] = b"AHZ1";
 const LIMIT: usize = 32 * 1024 * 1024;
+/// Bounds the memory for training together with the parameters in [`learn`].
+const SAMPLE_BYTES: usize = 2 << 20;
+/// Trains a dictionary with fixed parameters. The default of zstd tries dozens of
+/// them with tables of 2^20 entries, which takes more than 60 MB for any number of
+/// samples and compresses real records no better.
+fn learn(samples: &[Vec<u8>], size: usize) -> Result<Vec<u8>> {
+    use zstd::zstd_safe::zstd_sys::{
+        ZDICT_fastCover_params_t, ZDICT_isError, ZDICT_params_t, ZDICT_trainFromBuffer_fastCover,
+    };
+    let sizes: Vec<usize> = samples.iter().map(Vec::len).collect();
+    let text = samples.concat();
+    let mut dictionary = vec![0u8; size];
+    let parameters = ZDICT_fastCover_params_t {
+        k: 1024,
+        d: 8,
+        f: 18,
+        steps: 1,
+        nbThreads: 1,
+        splitPoint: 1.0,
+        accel: 1,
+        shrinkDict: 0,
+        shrinkDictMaxRegression: 0,
+        zParams: ZDICT_params_t {
+            compressionLevel: 3,
+            notificationLevel: 0,
+            dictID: 0,
+        },
+    };
+    // SAFETY: the buffers live for the whole call and have the given lengths. The
+    // sizes add up to the length of `text`.
+    let written = unsafe {
+        ZDICT_trainFromBuffer_fastCover(
+            dictionary.as_mut_ptr().cast(),
+            dictionary.len(),
+            text.as_ptr().cast(),
+            sizes.as_ptr(),
+            u32::try_from(sizes.len())?,
+            parameters,
+        )
+    };
+    // SAFETY: it only inspects the number.
+    ensure!(
+        unsafe { ZDICT_isError(written) } == 0 && written <= size,
+        "dictionary training failed"
+    );
+    dictionary.truncate(written);
+    Ok(dictionary)
+}
 fn suitable(bytes: &[u8]) -> bool {
     (256..=16384).contains(&bytes.len()) && serde_json::from_slice::<Value>(bytes).is_ok()
 }
+/// Steps of [`Store::maintain`]. Unused space in packed frames is always reclaimed.
+#[derive(Default, Clone, Copy)]
+pub struct Upkeep {
+    /// Delete records that are older. Expired cache entries are always deleted.
+    pub days: Option<u32>,
+    /// Only report what would happen.
+    pub dry: bool,
+    /// Move small blobs into the database.
+    pub pack: bool,
+    /// Rebuild the database without unused pages.
+    pub vacuum: bool,
+}
+
 impl Store {
     fn dict(&self, id: &[u8]) -> Result<Vec<u8>> {
         let name = blake3::Hash::from_slice(id)?.to_hex().to_string();
@@ -59,24 +120,28 @@ impl Store {
             .prepare("SELECT id,blob FROM records WHERE id>? ORDER BY id")?;
         let mut rows = stmt.query([last])?;
         let mut samples = vec![];
+        let mut size = 0;
         let mut cursor = last;
         while let Some(r) = rows.next()? {
             let bytes = self.get(&r.get::<_, String>(1)?)?;
             if suitable(&bytes) {
+                size += bytes.len();
                 samples.push(bytes)
             }
-            if samples.len() == 1000 {
+            if samples.len() == 1000 || size >= SAMPLE_BYTES {
                 cursor = r.get(0)?;
                 break;
             }
         }
-        if samples.len() < 1000 {
+        // Fewer are enough when they are large.
+        if samples.len() < 100 || (samples.len() < 1000 && size < SAMPLE_BYTES) {
             return Ok(false);
         }
-        let trained = zstd::dict::from_samples(&samples[..900], 16384)?;
+        let (known, test) = samples.split_at(samples.len() * 9 / 10);
+        let trained = learn(known, 16384)?;
         let mut c = zstd::bulk::Compressor::with_dictionary(3, &trained)?;
         let (mut before, mut after) = (0, 0);
-        for bytes in &samples[900..] {
+        for bytes in test {
             before += zstd::bulk::compress(bytes, 3)?.len();
             after += 36 + c.compress(bytes)?.len();
         }
@@ -92,11 +157,14 @@ impl Store {
     pub fn export(&self, mut writer: impl Write, include_blobs: bool) -> Result<()> {
         let mut stmt = self
             .db
-            .prepare("SELECT origin,session,tin,tout,ts,blob,hits,activity_key,parent_session,turn_id,state FROM records LEFT JOIN activities ON record_id=id ORDER BY id")?;
+            .prepare("SELECT origin,session,tin,tout,ts,blob,hits,activity_key,parent_session,turn_id,state,truncated FROM records LEFT JOIN activities ON record_id=id ORDER BY id")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id = r.get::<_, String>(5)?;
             let mut obj = json!({"origin":r.get::<_,String>(0)?,"session":r.get::<_,String>(1)?,"tokens_in":r.get::<_,i64>(2)?,"tokens_out":r.get::<_,i64>(3)?,"timestamp":r.get::<_,i64>(4)?,"blob_hash":id,"redactions":serde_json::from_str::<Value>(&r.get::<_,String>(6)?)?});
+            if r.get::<_, bool>("truncated")? {
+                obj["truncated"] = json!(true);
+            }
             for key in ["activity_key", "parent_session", "turn_id", "state"] {
                 if let Some(value) = r.get::<_, Option<String>>(key)? {
                     obj[key] = Value::String(value);
@@ -109,43 +177,53 @@ impl Store {
         }
         Ok(())
     }
-    /// Remove only known expired objects. Protect any remaining references,
-    /// including those carried by archived handoff capsules.
-    pub fn gc(&mut self, days: Option<u32>, dry: bool) -> Result<usize> {
-        Ok(self.maintain(days, dry, false)?.0)
-    }
-    pub fn maintain(
-        &mut self,
-        days: Option<u32>,
-        dry: bool,
-        vacuum: bool,
-    ) -> Result<(usize, Value)> {
-        use anyhow::Context;
+    /// Runs the requested steps while nobody else uses the store. Removes only known
+    /// expired objects and protects any remaining references, including those
+    /// carried by archived handoff capsules.
+    pub fn maintain(&mut self, plan: Upkeep) -> Result<Value> {
         self.maintenance
             .try_lock()
             .context("stop the daemon and active sessions before garbage collection")?;
-        let result = (|| {
-            let mut report = json!({"requested":vacuum});
-            if vacuum {
-                report = space::estimate(&self.db, self.blobs.parent().unwrap())?;
-                report["requested"] = json!(true);
-                if !dry {
-                    space::check(&report)?;
-                }
-            }
-            let count = self.collect_expired(days, dry)?;
-            if vacuum && !dry {
-                space::check(&space::estimate(&self.db, self.blobs.parent().unwrap())?)?;
-                self.db
-                    .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-                report["after_bytes"] =
-                    space::estimate(&self.db, self.blobs.parent().unwrap())?["database_bytes"]
-                        .clone();
-            }
-            Ok((count, report))
-        })();
+        let result = self.upkeep(plan);
         self.maintenance.lock_shared()?;
         result
+    }
+    fn upkeep(&mut self, plan: Upkeep) -> Result<Value> {
+        let home = self.blobs.parent().unwrap().to_owned();
+        let mut report = json!({"vacuum":{"requested":plan.vacuum},"pack":{"requested":plan.pack}});
+        if plan.vacuum {
+            report["vacuum"] = space::estimate(&self.db, &home)?;
+            report["vacuum"]["requested"] = json!(true);
+            if !plan.dry {
+                space::check(&report["vacuum"])?;
+            }
+        }
+        report["expired"] = json!(self.collect_expired(plan.days, plan.dry)?);
+        if plan.pack {
+            if plan.dry {
+                let loose = space::measure(&self.blobs)?;
+                report["pack"]["files"] = json!(loose.files);
+                report["pack"]["allocated_bytes"] = json!(loose.allocated);
+            } else {
+                report["pack"] = self.pack_all()?;
+                report["pack"]["requested"] = json!(true);
+            }
+        }
+        if !plan.dry {
+            report["pack"]["rewritten_frames"] = json!(self.compact()?);
+        }
+        if plan.vacuum && !plan.dry {
+            space::check(&space::estimate(&self.db, &home)?)?;
+            self.db.execute_batch("VACUUM;")?;
+        }
+        if (plan.vacuum || plan.pack) && !plan.dry {
+            self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        if plan.vacuum && !plan.dry {
+            report["vacuum"]["after_bytes"] =
+                space::estimate(&self.db, &home)?["database_bytes"].clone();
+        }
+        Ok(report)
     }
     fn collect_expired(&mut self, days: Option<u32>, dry: bool) -> Result<usize> {
         use rusqlite::TransactionBehavior;
@@ -201,6 +279,10 @@ impl Store {
             "invalid content address"
         );
         if !dry {
+            for id in &candidates {
+                tx.prepare_cached("DELETE FROM packed WHERE hash=unhex(?)")?
+                    .execute([id])?;
+            }
             tx.commit()?;
             for id in &candidates {
                 let path = self.blobs.join(id);
@@ -227,6 +309,8 @@ mod tests {
             session: "s",
             tokens_in: 4,
             tokens_out: 0,
+            observed: (0, 0),
+            truncated: false,
             payload: &body,
         })?;
         for include in [true, false] {
@@ -237,10 +321,19 @@ mod tests {
             assert!(!line.to_string().contains("secret"));
         }
         db.db.execute("UPDATE records SET ts=0", [])?;
-        assert_eq!(db.gc(None, false)?, 0);
-        assert_eq!(db.gc(Some(1), true)?, 1);
-        db.get(&id)?;
-        assert_eq!(db.gc(Some(1), false)?, 1);
+        let mut gc = |days, dry| -> Result<Value> {
+            let plan = Upkeep {
+                days,
+                dry,
+                ..Default::default()
+            };
+            let expired = db.maintain(plan)?["expired"].take();
+            assert_eq!(db.get(&id).is_ok(), dry || days.is_none());
+            Ok(expired)
+        };
+        assert_eq!(gc(None, false)?, 0);
+        assert_eq!(gc(Some(1), true)?, 1);
+        assert_eq!(gc(Some(1), false)?, 1);
         assert!(db.get(&id).is_err());
         Ok(())
     }

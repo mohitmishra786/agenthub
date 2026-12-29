@@ -85,6 +85,8 @@ fn record(
         session: trace,
         tokens_in: 0,
         tokens_out: 0,
+        observed: (0, 0),
+        truncated: false,
         payload: &data,
     })?;
     Ok(())

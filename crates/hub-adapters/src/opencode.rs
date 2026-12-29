@@ -1,8 +1,8 @@
 use anyhow::Result;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::Value;
-use std::path::Path;
+use std::{io::BufReader, path::Path};
 pub fn extract(v: &Value) -> (String, &Value) {
     (
         super::session(&v["info"]),
@@ -12,11 +12,14 @@ pub fn extract(v: &Value) -> (String, &Value) {
 /// Rows visited by one call, which bounds the transaction of the caller.
 const PAGE: i64 = 200;
 
+/// Larger messages are shortened while they are read.
 const MAX_ROW: usize = 4 * 1024 * 1024;
+/// Bytes kept of the parts of such a message.
+const PARTS: usize = 1024 * 1024;
 
 /// Do not publish usage before an assistant response completes.
 pub enum Event {
-    Complete(String),
+    Complete { text: String, truncated: bool },
     Pending,
     Skip,
 }
@@ -54,21 +57,27 @@ impl Snapshot {
             }
             Ok(plain)
         };
+        let data = format!("CASE WHEN octet_length(data)<{MAX_ROW} THEN data END");
         let text = "typeof(session_id)='text' AND typeof(data)='text' ORDER BY rowid LIMIT ?";
         let (layout, sql) = if has(
             "session_message",
             &["id", "session_id", "type", "data", "time_updated"],
         )? {
             let parts = if has("session_part", &["message_id", "ordinal", "data"])? {
-                "(SELECT json_group_array(json(data)) FROM (SELECT data FROM session_part
-                    WHERE message_id=m.id AND json_valid(data) ORDER BY ordinal))"
+                format!(
+                    "CASE WHEN (SELECT total(octet_length(data)) FROM session_part
+                        WHERE message_id=m.id)+octet_length(data)<{MAX_ROW}
+                     THEN (SELECT json_group_array(json(data)) FROM (SELECT data FROM session_part
+                        WHERE message_id=m.id AND json_valid(data) ORDER BY ordinal))
+                     ELSE 0 END"
+                )
             } else {
-                "NULL"
+                "NULL".to_owned()
             };
             (
                 "session_message",
                 format!(
-                    "SELECT rowid,session_id,data,type,time_updated,{parts}
+                    "SELECT rowid,session_id,{data},type,time_updated,{parts}
                      FROM session_message m WHERE rowid>? AND rowid<=? AND {text}"
                 ),
             )
@@ -83,7 +92,7 @@ impl Snapshot {
             (
                 "message",
                 format!(
-                    "SELECT rowid,session_id,data,NULL,{timestamp},NULL FROM message WHERE rowid>? AND rowid<=? AND {text}"
+                    "SELECT rowid,session_id,{data},NULL,{timestamp},NULL FROM message WHERE rowid>? AND rowid<=? AND {text}"
                 ),
             )
         } else {
@@ -103,6 +112,31 @@ impl Snapshot {
             |r| r.get(0),
         )?)
     }
+    /// Reads a large value piece by piece.
+    fn shortened(&self, table: &str, id: i64) -> Result<String> {
+        let blob = self.db.blob_open("main", table, "data", id, true)?;
+        super::shorten::document(&mut BufReader::new(blob))
+    }
+    /// The parts of a large message, shortened, up to a limit for all of them.
+    fn parts(&self, message: i64) -> Result<Vec<Value>> {
+        let mut rows = self.db.prepare_cached(
+            "SELECT rowid FROM session_part WHERE typeof(data)='text' AND message_id=
+             (SELECT id FROM session_message WHERE rowid=?) ORDER BY ordinal",
+        )?;
+        let mut parts = vec![];
+        let mut size = 0;
+        for id in rows.query_map([message], |r| r.get(0))? {
+            let Ok(text) = self.shortened("session_part", id?) else {
+                continue;
+            };
+            size += text.len();
+            if size > PARTS {
+                break;
+            }
+            parts.extend(serde_json::from_str::<Value>(&text));
+        }
+        Ok(parts)
+    }
     /// Visit one page after a row. Return the last row seen, if any.
     pub fn read(
         &self,
@@ -116,11 +150,17 @@ impl Snapshot {
         let mut last = None;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let (Ok(session), Ok(text)) = (row.get::<_, String>(1), row.get::<_, String>(2)) else {
+            let (Ok(session), Ok(text)) =
+                (row.get::<_, String>(1), row.get::<_, Option<String>>(2))
+            else {
                 last = Some(id);
                 continue;
             };
-            let Ok(Value::Object(mut data)) = serde_json::from_str(&text) else {
+            let mut truncated = text.is_none();
+            let text = text.map_or_else(|| self.shortened(self.layout, id), Ok);
+            let Ok(Value::Object(mut data)) =
+                text.and_then(|text| Ok(serde_json::from_str(&text)?))
+            else {
                 last = Some(id);
                 continue;
             };
@@ -154,15 +194,25 @@ impl Snapshot {
             if let Some(kind) = kind {
                 data.insert("type".into(), kind.into());
             }
-            if let Ok(Some(parts)) = row.get::<_, Option<String>>(5)
-                && parts.len() + text.len() < MAX_ROW
-                && let Ok(Value::Array(parts)) = serde_json::from_str(&parts)
-                && !parts.is_empty()
-            {
+            let parts = match row.get_ref(5)? {
+                ValueRef::Text(parts) => serde_json::from_slice(parts).unwrap_or_default(),
+                ValueRef::Integer(_) => {
+                    truncated = true;
+                    self.parts(id)?
+                }
+                _ => vec![],
+            };
+            if !parts.is_empty() {
                 data.insert("content".into(), parts.into());
             }
             data.insert("session_id".into(), session.into());
-            visit(id, Event::Complete(Value::Object(data).to_string()))?;
+            visit(
+                id,
+                Event::Complete {
+                    text: Value::Object(data).to_string(),
+                    truncated,
+                },
+            )?;
             last = Some(id);
         }
         Ok(last)

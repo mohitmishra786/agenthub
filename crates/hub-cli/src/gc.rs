@@ -1,6 +1,7 @@
 //! Use each owner's sweep and locks. Missing roots are not an invitation to initialize them.
 use anyhow::Result;
 use hub_schema::Config;
+use hub_store::Upkeep;
 use memcage_cache::{lru, mount::CacheRoot};
 use memcage_lease::{
     process_group::DEFAULT_GRACE,
@@ -9,13 +10,18 @@ use memcage_lease::{
 };
 use serde_json::{Value, json};
 
-pub fn run(days: Option<u32>, dry: bool, vacuum: bool) -> Result<Value> {
+pub fn run(plan: Upkeep) -> Result<Value> {
+    let dry = plan.dry;
     let cfg = Config::inspect(Config::location()?)?;
     let present = cfg.home.join("state.db").try_exists()?;
-    let (expired, plan) = if present {
-        hub_store::Store::open(&cfg.home)?.maintain(days.or(cfg.retention_days), dry, vacuum)?
+    let archive = if present {
+        hub_store::Store::open(&cfg.home)?.maintain(Upkeep {
+            days: plan.days.or(cfg.retention_days),
+            ..plan
+        })?
     } else {
-        (0, json!({"requested":vacuum,"skipped":true}))
+        json!({"expired":0,"vacuum":{"requested":plan.vacuum,"skipped":true},
+            "pack":{"requested":plan.pack,"skipped":true}})
     };
     let path = StateDir::default_path()?;
     let mut orphans = json!({"skipped":true});
@@ -46,7 +52,10 @@ pub fn run(days: Option<u32>, dry: bool, vacuum: bool) -> Result<Value> {
     } else {
         json!({"skipped":true})
     };
-    Ok(json!({"dry_run":dry,"vacuum":plan,"expired_blobs":expired,
-        "archive":{"skipped":!present,"expired_blobs":expired},
-        "orphans":orphans,"scratch":scratch,"cache":cache}))
+    Ok(
+        json!({"dry_run":dry,"vacuum":archive["vacuum"],"pack":archive["pack"],
+        "expired_blobs":archive["expired"],
+        "archive":{"skipped":!present,"expired_blobs":archive["expired"]},
+        "orphans":orphans,"scratch":scratch,"cache":cache}),
+    )
 }

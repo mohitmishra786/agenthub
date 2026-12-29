@@ -8,8 +8,8 @@ repository.workspace = true
 
 [dependencies]
 hub-redact.workspace = true
-rusqlite = { workspace = true, features = ["functions"] }
-zstd.workspace = true
+rusqlite = { workspace = true, features = ["functions","fallible_uint"] }
+zstd = { workspace = true, features = ["experimental"] }
 blake3.workspace = true
 rustix = { version = "1", features = ["fs"] }
 tempfile.workspace = true

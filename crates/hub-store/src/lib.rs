@@ -2,17 +2,19 @@
 mod activity;
 pub use activity::Activity;
 mod archive;
+pub use archive::Upkeep;
 mod excerpt;
+mod pack;
 mod search;
 mod space;
 mod spans;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use hub_redact::{Scrubbed, scrub};
 use hub_schema::{atomic_write, now, private_dir};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -26,6 +28,9 @@ pub struct Store {
     pub blobs: PathBuf,
     batching: Cell<bool>,
     unsynced: Cell<bool>,
+    unpacked: RefCell<pack::Cache>,
+    #[cfg(test)]
+    crash: Cell<&'static str>,
 }
 pub fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -57,6 +62,10 @@ pub struct Record<'a> {
     pub session: &'a str,
     pub tokens_in: i64,
     pub tokens_out: i64,
+    /// Input and output tokens that another source already counts.
+    pub observed: (i64, i64),
+    /// The payload is only an excerpt of the original.
+    pub truncated: bool,
     pub payload: &'a Scrubbed,
 }
 fn lock_file(path: &Path) -> Result<fs::File> {
@@ -68,15 +77,29 @@ fn lock_file(path: &Path) -> Result<fs::File> {
         .mode(0o600)
         .open(path)?)
 }
+/// Version of the database layout.
+const VERSION: i64 = 8;
+/// Waits a moment for other programs to close the store.
+fn alone(maintenance: &fs::File) -> Result<()> {
+    let start = std::time::Instant::now();
+    while maintenance.try_lock().is_err() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "the archive needs an upgrade: first stop the daemon and all sessions of the older version"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         private_dir(home)?;
-        let maintenance = lock_file(&home.join("maintenance.lock"))?;
-        maintenance.lock_shared()?;
         // Creating or upgrading the database takes several steps, and SQLite does
         // not wait for the switch to WAL. Let one opener at a time through.
         let setup = lock_file(&home.join("setup.lock"))?;
         setup.lock()?;
+        let maintenance = lock_file(&home.join("maintenance.lock"))?;
+        maintenance.lock_shared()?;
         let blobs = home.join("blobs");
         private_dir(&blobs)?;
         private_dir(&blobs.join("dicts"))?;
@@ -104,7 +127,14 @@ impl Store {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 7, "database was created by a newer version");
+        ensure!(
+            version <= VERSION,
+            "database was created by a newer version"
+        );
+        if (1..VERSION).contains(&version) {
+            // Programs of an older version that still run cannot read a new one.
+            alone(&maintenance)?;
+        }
         if version < 2 {
             db.execute_batch(include_str!("v2.sql"))?;
         }
@@ -118,12 +148,19 @@ impl Store {
         if version < 7 {
             db.execute_batch(include_str!("v7.sql"))?;
         }
+        if version < 8 {
+            db.execute_batch(include_str!("v8.sql"))?;
+        }
+        maintenance.lock_shared()?;
         Ok(Self {
             db,
             blobs,
             maintenance,
             batching: Cell::new(false),
             unsynced: Cell::new(false),
+            unpacked: RefCell::default(),
+            #[cfg(test)]
+            crash: Cell::new(""),
         })
     }
     /// Commit many records at once. A full flush per record limits a backlog to
@@ -170,22 +207,47 @@ impl Store {
     pub fn put(&self, body: &Scrubbed) -> Result<String> {
         let bytes = body.as_bytes();
         let id = hash(bytes);
-        let path = self.blobs.join(&id);
         // Replace a blob damaged by an interrupted batch instead of failing forever.
-        if !self.get(&id).is_ok_and(|stored| stored == bytes) {
-            self.write_blob(&path, &self.encode(bytes)?)?;
+        let known = match self.loose(&id) {
+            Ok(None) => self.packed(&self.db, &id),
+            file => file,
+        };
+        if !known.is_ok_and(|stored| stored.is_some_and(|stored| stored == bytes)) {
+            self.write_blob(&self.blobs.join(&id), &self.encode(bytes)?)?;
         }
         ensure!(self.get(&id)? == bytes, "archive verification failed");
         Ok(id)
     }
-    pub fn get(&self, id: &str) -> Result<Vec<u8>> {
+    /// Reads a blob that is a file of its own.
+    fn loose(&self, id: &str) -> Result<Option<Vec<u8>>> {
         ensure!(
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid blob id"
         );
-        let data = self.decode(&fs::read(self.blobs.join(id))?)?;
+        let file = match fs::read(self.blobs.join(id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        let data = self.decode(&file)?;
         ensure!(hash(&data) == id, "corrupt archive");
-        Ok(data)
+        Ok(Some(data))
+    }
+    pub fn get(&self, id: &str) -> Result<Vec<u8>> {
+        let file = self.loose(id);
+        if let Ok(Some(data)) = file {
+            return Ok(data);
+        }
+        if let Some(data) = self.packed(&self.db, id)? {
+            return Ok(data);
+        }
+        file?;
+        // It may have been packed after a query began that is still open here.
+        let db = Connection::open_with_flags(
+            self.blobs.with_file_name("state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        self.packed(&db, id)?.context("missing from the archive")
     }
     pub fn checkpoint(&self, source: &str) -> Result<i64> {
         Ok(self
@@ -210,9 +272,9 @@ impl Store {
         {
             (tokens_in, tokens_out) = (0, 0);
         }
-        let inserted=tx.execute("INSERT OR IGNORE INTO records(source,off,origin,session,tin,tout,blob,hits,ts)
-            SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM activities WHERE activity_key=?)",
-            params![rec.source,rec.offset,rec.origin,rec.session,tokens_in,tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now(),activity.as_ref().map(|a|a.key)])?;
+        let inserted=tx.execute("INSERT OR IGNORE INTO records(source,off,origin,session,tin,tout,blob,hits,ts,observed_in,observed_out,truncated)
+            SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM activities WHERE activity_key=?)",
+            params![rec.source,rec.offset,rec.origin,rec.session,tokens_in,tokens_out,id,serde_json::to_string(&rec.payload.hits)?,now(),rec.observed.0,rec.observed.1,rec.truncated,activity.as_ref().map(|a|a.key)])?;
         if inserted > 0 {
             let row_id = tx.last_insert_rowid();
             if let Some(a) = &activity {
@@ -260,16 +322,79 @@ impl Store {
         id.map(|h| self.get(&h)).transpose()
     }
     pub fn stats(&self) -> Result<Value> {
-        let mut s=self.db.prepare("SELECT origin,count(*),sum(tin),sum(tout) FROM records GROUP BY origin ORDER BY origin")?;
-        let rows=s.query_map([],|r|Ok(json!({"origin":r.get::<_,String>(0)?,"records":r.get::<_,i64>(1)?,"tokens_in":r.get::<_,i64>(2)?,"tokens_out":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut s=self.db.prepare("SELECT origin,count(*),sum(tin),sum(tout),sum(observed_in),sum(observed_out),sum(truncated) FROM records GROUP BY origin ORDER BY origin")?;
+        let rows=s.query_map([],|r|{
+            let mut row=json!({"origin":r.get::<_,String>(0)?,"records":r.get::<_,i64>(1)?,"tokens_in":r.get::<_,i64>(2)?,"tokens_out":r.get::<_,i64>(3)?});
+            for (i,key) in [(4,"observed_tokens_in"),(5,"observed_tokens_out"),(6,"truncated")] {
+                let n:i64=r.get(i)?;
+                if n>0 {row[key]=json!(n)}
+            }
+            Ok(row)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
-            json!({"storage":space::report(self.blobs.parent().unwrap())?,"by_source":rows,"span_count":self.db.query_row("SELECT count(*) FROM spans",[],|r|r.get::<_,i64>(0))?,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
+            json!({"storage":space::report(&self.db,self.blobs.parent().unwrap())?,"by_source":rows,"span_count":self.db.query_row("SELECT count(*) FROM spans",[],|r|r.get::<_,i64>(0))?,"dropped":self.db.query_row("SELECT n FROM drops",[],|r|r.get::<_,i64>(0))?}),
         )
     }
 }
+/// Turns a database without packed blobs back into one of version 7.
+#[cfg(test)]
+const UNDO_V8: &str = "DROP TABLE pack_frames; DROP TABLE packed; DROP TABLE pack_cursor;
+    ALTER TABLE records DROP COLUMN truncated; ALTER TABLE records DROP COLUMN observed_in;
+    ALTER TABLE records DROP COLUMN observed_out; ALTER TABLE cards DROP COLUMN project;
+    PRAGMA user_version=7;";
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_keeps_every_record_and_needs_the_store_alone() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let db = Store::open(t.path())?;
+        let mut ids = vec![];
+        for i in 0..50 {
+            ids.push(db.append(Record {
+                source: "log",
+                offset: i,
+                origin: "claude",
+                session: "s",
+                tokens_in: 3,
+                tokens_out: 2,
+                observed: (0, 0),
+                truncated: false,
+                payload: &scrub(&format!("{{\"n\":{i}}}")),
+            })?);
+        }
+        let export = |db: &Store| -> Result<Vec<u8>> {
+            let mut out = vec![];
+            db.export(&mut out, true)?;
+            Ok(out)
+        };
+        let before = export(&db)?;
+        db.db.execute_batch(UNDO_V8)?;
+        drop(db);
+        let columns = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row(
+                "SELECT count(*) FROM pragma_table_info('records')",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        // A program of the older version keeps its lock for as long as it runs.
+        let old = lock_file(&t.path().join("maintenance.lock"))?;
+        old.lock_shared()?;
+        assert!(Store::open(t.path()).is_err());
+        assert_eq!(columns(&Connection::open(t.path().join("state.db"))?)?, 10);
+        drop(old);
+        let mut db = Store::open(t.path())?;
+        assert_eq!(columns(&db.db)?, 13);
+        assert_eq!(export(&db)?, before);
+        db.maintain(Upkeep {
+            pack: true,
+            ..Default::default()
+        })?;
+        assert_eq!(export(&db)?, before);
+        assert_eq!(db.stats()?["by_source"][0]["tokens_in"], 150);
+        Ok(())
+    }
     #[test]
     fn concurrent_first_opens_share_one_setup() -> Result<()> {
         for _ in 0..20 {
@@ -288,7 +413,7 @@ mod tests {
             })?;
             let db = Store::open(tmp.path())?;
             let version: i64 = db.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 7);
+            assert_eq!(version, VERSION);
         }
         Ok(())
     }
@@ -305,6 +430,8 @@ mod tests {
                 session: "s",
                 tokens_in: 1,
                 tokens_out: 1,
+                observed: (0, 0),
+                truncated: false,
                 payload: &body,
             })
         };
@@ -340,6 +467,8 @@ mod tests {
             session: "s",
             tokens_in: 5,
             tokens_out: 7,
+            observed: (0, 0),
+            truncated: false,
             payload: &body,
         })?;
         assert_eq!(db.checkpoint("log")?, 45);

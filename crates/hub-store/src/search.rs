@@ -98,6 +98,8 @@ mod tests {
                 session,
                 tokens_in: 0,
                 tokens_out: 0,
+                observed: (0, 0),
+                truncated: false,
                 payload: &scrub(&body),
             })?;
         }
@@ -163,11 +165,14 @@ fn compact_upgrade_preserves_archive_and_cursor() -> Result<()> {
         payload: &full,
         tokens_in: 1,
         tokens_out: 2,
+        observed: (0, 0),
+        truncated: false,
     })?;
     db.db.execute(
         "UPDATE search SET body=?,expanded=? WHERE rowid=1",
         params![text, text],
     )?;
+    db.db.execute_batch(UNDO_V8)?;
     db.db.execute_batch("PRAGMA user_version=5")?;
     drop(db);
     let mut db = Store::open(tmp.path())?;
@@ -180,7 +185,10 @@ fn compact_upgrade_preserves_archive_and_cursor() -> Result<()> {
     assert_eq!(db.checkpoint("input")?, 17);
     assert_eq!(db.get(&id)?, full.as_bytes());
     assert_eq!(db.search("ERR_CONNECTION_REFUSED", 1)?[0]["blob"], id);
-    db.maintain(None, false, true)?;
+    db.maintain(Upkeep {
+        vacuum: true,
+        ..Default::default()
+    })?;
     assert!(tmp.path().join("state.db").metadata()?.len() < 240000);
     Ok(())
 }

@@ -78,7 +78,7 @@ pub fn handle(home: &Path, event: &str, v: &Value, root: &Path) -> Result<String
         v["summary"].as_str().unwrap_or_default()
     ));
     let err = v["error"].as_str().map(clean);
-    s.db.execute("INSERT INTO cards VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET summary=CASE WHEN ?5 THEN excluded.summary ELSE summary END, updated=excluded.updated,error=coalesce(excluded.error,error)",params![id,summary,now(),err,event!="SessionEnd"||v["summary"].is_string()])?;
+    s.db.execute("INSERT INTO cards(session,summary,updated,error) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET summary=CASE WHEN ?5 THEN excluded.summary ELSE summary END, updated=excluded.updated,error=coalesce(excluded.error,error)",params![id,summary,now(),err,event!="SessionEnd"||v["summary"].is_string()])?;
     atomic_write(&toc, hub_trace::cards(&s)?.as_bytes())?;
     Ok(String::new())
 }

@@ -1496,6 +1496,7 @@ dependencies = [
  "memcage-core",
  "memcage-microvm",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
 ]

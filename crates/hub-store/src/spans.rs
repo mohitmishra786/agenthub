@@ -43,7 +43,9 @@ pub(crate) fn index(tx: &Connection, id: i64, payload: &Scrubbed) -> Result<()> 
                         .or_else(|| attr(span, "gen_ai.usage.completion_tokens")),
                 );
                 tx.execute(
-                    "INSERT INTO spans VALUES (?,?,?,?,?,?,?,?,?)",
+                    // Exporters repeat a request when its answer got lost.
+                    "INSERT INTO spans SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE ?3='' OR NOT EXISTS
+                     (SELECT 1 FROM spans WHERE trace_id=?2 AND span_id=?3)",
                     params![id, t, child, parent, harness, model, tin, tout, elapsed],
                 )?;
             }
@@ -66,6 +68,8 @@ mod tests {
             session: "tr",
             tokens_in: 3,
             tokens_out: 0,
+            observed: (0, 0),
+            truncated: false,
             payload: &scrub(&row.to_string()),
         })?;
         assert_eq!(store.db.query_row("SELECT latency_ms FROM spans WHERE trace_id='tr' AND parent_span_id='parent' AND harness='codex' AND model='model' AND tokens_in=3",[],|r|r.get::<_,i64>(0))?,6);

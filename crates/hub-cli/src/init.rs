@@ -180,7 +180,19 @@ fn write(dir: &Path, snippets: &[Snippet]) -> Result<()> {
 }
 
 pub fn run(directory: Option<&Path>) -> Result<()> {
-    let snippets = snippets()?;
+    let mut snippets = snippets()?;
+    let configured = hub_schema::Config::inspect(hub_schema::Config::location()?)?.otlp_port;
+    let default = hub_schema::Config::default().otlp_port;
+    // A free port differs every time, so snippets cannot name it.
+    let port = if configured == 0 { default } else { configured };
+    for s in &mut snippets {
+        let address = |port| format!("//{}/", hub_ingest::otlp_address(port));
+        let bare = |port| format!("//{}\"", hub_ingest::otlp_address(port));
+        s.content = s
+            .content
+            .replace(&address(default), &address(port))
+            .replace(&bare(default), &bare(port));
+    }
     if let Some(dir) = directory {
         write(dir, &snippets)?;
         println!(
@@ -190,7 +202,10 @@ pub fn run(directory: Option<&Path>) -> Result<()> {
     } else {
         println!("Dry run. Review and merge the snippets manually.");
     }
-    println!("Put hub on PATH and run hub daemon for OTLP at http://127.0.0.1:4318.");
+    println!(
+        "Put hub on PATH and run hub daemon for OTLP at http://{}.",
+        hub_ingest::otlp_address(port)
+    );
     for s in snippets {
         println!("\n# {} → {}", s.file, s.target);
         if directory.is_none() {

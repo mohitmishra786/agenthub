@@ -110,7 +110,11 @@ enum Command {
     },
     /// Sweep orphan leases, scratch, shared caches and expired archive data.
     Gc {
-        /// Compact the archive database after retention. Requires exclusive access.
+        /// Move small archive files into the database. Requires exclusive access.
+        #[arg(long)]
+        pack: bool,
+        /// Rebuild the archive database without unused pages, after packing if both
+        /// are given. Requires exclusive access.
         #[arg(long)]
         vacuum: bool,
         #[arg(long)]
@@ -304,9 +308,16 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Gc {
             days,
             dry_run,
+            pack,
             vacuum,
         }) => {
-            println!("{}", gc::run(days, dry_run, vacuum)?);
+            let plan = hub_store::Upkeep {
+                days,
+                dry: dry_run,
+                pack,
+                vacuum,
+            };
+            println!("{}", gc::run(plan)?);
         }
     }
     Ok(())

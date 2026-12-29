@@ -8,7 +8,8 @@ repository.workspace = true
 
 [dependencies]
 hub-redact.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["blob"] }
+serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 hub-schema.workspace = true

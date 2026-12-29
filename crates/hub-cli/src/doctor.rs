@@ -244,7 +244,7 @@ impl Report {
                 "otlp",
                 "error",
                 "Loopback listener status unavailable",
-                "Check local access to 127.0.0.1:4318.",
+                &format!("Check local access to {addr}."),
             ),
         }
     }
@@ -356,8 +356,9 @@ pub fn run(as_json: bool) {
             "Check AGENTHUB_HOME, config.toml and environment overrides.",
         ),
     }
-    report.tools(&cfg.unwrap_or_default());
-    report.port(hub_ingest::OTLP_ADDR.into());
+    let cfg = cfg.unwrap_or_default();
+    report.tools(&cfg);
+    report.port(hub_ingest::otlp_address(cfg.otlp_port).into());
     report.runtime();
     if as_json {
         println!(

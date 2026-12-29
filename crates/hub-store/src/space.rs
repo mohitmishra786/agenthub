@@ -3,10 +3,10 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 
 #[derive(Default, Clone, Copy)]
-struct Size {
-    logical: u64,
-    allocated: u64,
-    files: u64,
+pub(crate) struct Size {
+    pub logical: u64,
+    pub allocated: u64,
+    pub files: u64,
 }
 impl Size {
     fn include(&mut self, other: Self) {
@@ -18,7 +18,7 @@ impl Size {
         json!({"logical_bytes":self.logical,"allocated_bytes":self.allocated,"files":self.files})
     }
 }
-fn measure(path: &Path) -> Result<Size> {
+pub(crate) fn measure(path: &Path) -> Result<Size> {
     let mut total = Size::default();
     let m = match path.symlink_metadata() {
         Ok(m) => m,
@@ -38,7 +38,7 @@ fn measure(path: &Path) -> Result<Size> {
     }
     Ok(total)
 }
-pub fn report(home: &Path) -> Result<Value> {
+pub fn report(db: &Connection, home: &Path) -> Result<Value> {
     let mut storage = json!({});
     let mut total = Size::default();
     for path in ["state.db", "state.db-wal", "state.db-shm", "blobs"] {
@@ -47,12 +47,24 @@ pub fn report(home: &Path) -> Result<Value> {
         total.include(size);
     }
     storage["total"] = total.report();
+    // Part of the database.
+    storage["packed"] = db.query_row(
+        "SELECT (SELECT count(*) FROM packed),count(*),coalesce(sum(raw),0),coalesce(sum(length(data)),0) FROM pack_frames",
+        [],
+        |r| {
+            Ok(json!({"blobs":r.get::<_,i64>(0)?,"frames":r.get::<_,i64>(1)?,
+                "unpacked_bytes":r.get::<_,i64>(2)?,"stored_bytes":r.get::<_,i64>(3)?}))
+        },
+    )?;
     Ok(storage)
 }
 
-pub fn estimate(db: &Connection, home: &Path) -> Result<Value> {
+pub(crate) fn available(home: &Path) -> Result<u64> {
     let stat = rustix::fs::statvfs(home)?;
-    let available = stat.f_bavail.saturating_mul(stat.f_frsize);
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+pub fn estimate(db: &Connection, home: &Path) -> Result<Value> {
+    let available = available(home)?;
     let (size,free):(i64,i64)=db.query_row(
         "SELECT page_count*page_size,freelist_count*page_size FROM pragma_page_count,pragma_page_size,pragma_freelist_count",
         [],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -79,6 +91,10 @@ mod tests {
     #[test]
     fn reports_allocation_preflights_and_vacuums_under_lock() -> Result<()> {
         let t = tempfile::tempdir()?;
+        let vacuum = Upkeep {
+            vacuum: true,
+            ..Default::default()
+        };
         let mut db = Store::open(t.path())?;
         db.put(&scrub("sample"))?;
         let data = db.stats()?;
@@ -88,16 +104,20 @@ mod tests {
         }
         db.db.execute_batch("CREATE TABLE transient(x); INSERT INTO transient VALUES(zeroblob(1048576)); DROP TABLE transient;")?;
         let other = Store::open(t.path())?;
-        assert!(db.maintain(None, false, true).is_err());
+        assert!(db.maintain(vacuum).is_err());
         drop(other);
-        let (_, plan) = db.maintain(None, true, true)?;
+        let plan = db.maintain(Upkeep {
+            dry: true,
+            ..vacuum
+        })?["vacuum"]
+            .take();
         assert!(plan["free_page_bytes"].as_u64().unwrap() >= 1048576);
         assert!(
             plan["required_bytes"].as_u64().unwrap()
                 >= 2 * plan["database_bytes"].as_u64().unwrap() + (64 << 20)
         );
         assert!(check(&json!({"enough_space":false})).is_err());
-        let (_, done) = db.maintain(None, false, true)?;
+        let done = db.maintain(vacuum)?["vacuum"].take();
         assert!(done["after_bytes"].as_u64().unwrap() < plan["database_bytes"].as_u64().unwrap());
         Ok(())
     }

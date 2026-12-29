@@ -478,3 +478,118 @@ fn backlog_of_one_harness_does_not_starve_another() -> Result<()> {
     assert!(!hub_ingest::tail::pass(&cfg, false, None, Some(&stop))?);
     Ok(())
 }
+
+/// A Claude row whose content is far larger than one record may be.
+fn large_claude_row() -> String {
+    let text = "ordinary words fill this result ".repeat(170_000);
+    format!(
+        r#"{{"sessionId":"big","type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"password=hunter2 {text}"}}],"usage":{{"input_tokens":11,"cache_read_input_tokens":4,"output_tokens":5}}}}}}"#
+    )
+}
+#[test]
+fn oversized_record_keeps_session_usage_and_an_excerpt() -> Result<()> {
+    let f = Fixture::new()?;
+    let row = large_claude_row();
+    assert!(row.len() > 5 << 20);
+    fs::write(&f.path, format!("{row}\n{{\"sessionId\":\"big\"}}\n"))?;
+    let read = || tail(&f.db, ClaudeCode, &f.path, false, false);
+    read()?;
+    read()?;
+    assert_eq!(f.count("SELECT count(*) FROM corruptions")?, 0);
+    assert_eq!(
+        f.count("SELECT count(*) FROM records WHERE session='big'")?,
+        2
+    );
+    assert_eq!(f.count("SELECT sum(tin) FROM records")?, 15);
+    assert_eq!(f.count("SELECT sum(tout) FROM records")?, 5);
+    assert_eq!(
+        f.count("SELECT count(*) FROM records WHERE truncated AND off=1+(SELECT min(off)-1 FROM records)")?,
+        1
+    );
+    assert_eq!(f.db.stats()?["by_source"][0]["truncated"], 1);
+    let mut lines = vec![];
+    f.db.export(&mut lines, true)?;
+    let lines = String::from_utf8(lines)?;
+    let first: serde_json::Value = serde_json::from_str(lines.lines().next().unwrap())?;
+    assert_eq!(first["truncated"], true);
+    let body = first["body"].as_str().unwrap();
+    assert!(body.len() < 20_000 && body.contains("ordinary words") && body.contains("[truncated"));
+    assert!(!lines.contains("hunter2"));
+    // The original is the only complete copy.
+    f.old()?;
+    tail(&f.db, ClaudeCode, &f.path, true, false)?;
+    assert!(f.path.exists());
+    Ok(())
+}
+#[test]
+fn oversized_opencode_message_is_shortened() -> Result<()> {
+    let f = Fixture::new()?;
+    let p = f.path.with_extension("db");
+    let fresh = hub_schema::now() * 1000;
+    let db = rusqlite::Connection::open(&p)?;
+    db.execute_batch(
+        "CREATE TABLE session_message(id text PRIMARY KEY,session_id text NOT NULL,type text NOT NULL,time_updated integer NOT NULL,data text NOT NULL);
+         CREATE TABLE session_part(message_id text,ordinal integer,data text);",
+    )?;
+    let long = "a long tool result ".repeat(300_000);
+    let usage = r#""time":{"completed":5},"tokens":{"input":2,"output":3,"cache":{"read":10}}"#;
+    for (id, data) in [
+        ("parts", format!("{{{usage}}}")),
+        (
+            "data",
+            format!(r#"{{"text":"api_key=hidden {long}",{usage}}}"#),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO session_message VALUES(?,'s','assistant',?,?)",
+            rusqlite::params![id, fresh, data],
+        )?;
+    }
+    for (n, text) in ["first", &long, "last"].iter().enumerate() {
+        db.execute(
+            "INSERT INTO session_part VALUES('parts',?,?)",
+            rusqlite::params![n as i64, format!(r#"{{"text":"{text}"}}"#)],
+        )?;
+    }
+    drop(db);
+    tail(&f.db, OpenCode, &p, false, false)?;
+    assert_eq!(f.count("SELECT count(*) FROM records WHERE truncated")?, 2);
+    assert_eq!(f.count("SELECT sum(tin) FROM records")?, 24);
+    let mut lines = vec![];
+    f.db.export(&mut lines, true)?;
+    let lines = String::from_utf8(lines)?;
+    assert!(lines.len() < 60_000 && !lines.contains("hidden"));
+    let parts = lines.lines().next().unwrap();
+    assert!(parts.contains("first") && parts.contains("last") && parts.contains("[truncated"));
+    Ok(())
+}
+#[test]
+fn a_scan_packs_what_it_archived() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let logs = dir.path().join("logs");
+    fs::create_dir(&logs)?;
+    let mut text = String::new();
+    for i in 0..1500 {
+        text += &format!(
+            "{{\"sessionId\":\"s\",\"n\":{i},\"text\":\"{}\"}}\n",
+            format!("step {i} read file number {} ", i * 7 % 311).repeat(20)
+        );
+    }
+    fs::write(logs.join("a.jsonl"), text)?;
+    let mut cfg = Config::open(dir.path().join("state"))?;
+    for name in ["codex", "gemini", "opencode"] {
+        cfg.logs.insert(name.into(), vec![]);
+    }
+    cfg.logs.insert("claude".into(), vec![logs]);
+    scan(&cfg, false)?;
+    let db = Store::open(&cfg.home)?;
+    let storage = &db.stats()?["storage"];
+    let packed = storage["packed"]["blobs"].as_i64().unwrap();
+    assert!(packed > 1000, "{storage}");
+    // The rest does not fill a frame yet. Dictionaries are files, too.
+    assert!(storage["blobs"]["files"].as_i64().unwrap() < 1510 - packed);
+    let mut lines = vec![];
+    db.export(&mut lines, true)?;
+    assert_eq!(lines.split(|b| *b == b'\n').count(), 1501);
+    Ok(())
+}

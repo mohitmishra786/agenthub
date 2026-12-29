@@ -1,5 +1,5 @@
 //! Ingest on loopback. Acknowledge only after durable storage.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     body::Bytes,
@@ -27,7 +27,11 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 mod history;
 pub mod tail;
-pub const OTLP_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4318);
+mod usage;
+/// Telemetry is only ever received from this machine.
+pub const fn otlp_address(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+}
 /// Time for each harness before the next one gets its turn.
 const SLICE: Duration = Duration::from_secs(1);
 struct Batch {
@@ -63,54 +67,24 @@ fn decode(signal: &str, body: &[u8], proto: bool) -> Result<Value> {
     );
     Ok(v)
 }
-fn usage(v: &Value, stats: &mut (i64, i64)) {
-    match v {
-        Value::Object(m) => {
-            if let Some(key) = v["key"].as_str() {
-                let n = &v["value"]["intValue"];
-                let n = n
-                    .as_i64()
-                    .or_else(|| n.as_str()?.parse().ok())
-                    .unwrap_or(0)
-                    .max(0);
-                match key {
-                    "gen_ai.usage.input_tokens" | "gen_ai.usage.prompt_tokens" => {
-                        stats.0 = stats.0.saturating_add(n)
-                    }
-                    "gen_ai.usage.output_tokens" | "gen_ai.usage.completion_tokens" => {
-                        stats.1 = stats.1.saturating_add(n)
-                    }
-                    _ => {}
-                }
-            }
-            for item in m.values() {
-                usage(item, stats)
-            }
-        }
-        Value::Array(a) => {
-            for item in a {
-                usage(item, stats)
-            }
-        }
-        _ => {}
-    }
-}
 fn persist(store: &Store, b: &Batch) -> StatusCode {
     let Ok(v) = decode(&b.signal, &b.body, b.proto) else {
         return StatusCode::BAD_REQUEST;
     };
-    let mut stats = (0, 0);
-    usage(&v, &mut stats);
     let body = scrub(&v.to_string());
     let source = format!("otlp/{}", b.signal);
-    let result = store.checkpoint(&source).and_then(|off| {
+    // In one transaction, so that a request that fails is counted when it is repeated.
+    let result = store.batch(|| {
+        let usage = usage::count(store, &v)?;
         store.append(Record {
             source: &source,
-            offset: off + 1,
+            offset: store.checkpoint(&source)? + 1,
             origin: &source,
             session: "otlp",
-            tokens_in: stats.0,
-            tokens_out: stats.1,
+            tokens_in: usage.counted.0,
+            tokens_out: usage.counted.1,
+            observed: usage.observed,
+            truncated: false,
             payload: &body,
         })
     });
@@ -181,15 +155,20 @@ pub fn router(store: Store) -> Router {
         .with_state(Queue { tx, drops })
 }
 pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(OTLP_ADDR).await?;
+    let address = otlp_address(cfg.otlp_port);
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address}"))?;
+    println!("OTLP: http://{}", listener.local_addr()?);
     let app = router(Store::open(&cfg.home)?);
     // Exiting waits for blocking tasks, so a scan has to notice the shutdown.
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     tokio::spawn(async move {
         let cfg = Arc::new(cfg);
+        // Something changed since the archive was last tidied up.
         let mut backlog = true;
-        let mut trained = std::time::Instant::now();
+        let mut tidied = std::time::Instant::now();
         while !stopped.load(Ordering::Acquire) {
             let (c, s) = (cfg.clone(), stopped.clone());
             let caught_up = match tokio::task::spawn_blocking(move || {
@@ -205,16 +184,24 @@ pub async fn serve(cfg: Config, dry: bool) -> Result<()> {
             };
             if caught_up {
                 if !dry
-                    && (backlog || trained.elapsed() >= Duration::from_secs(300))
+                    && (backlog || tidied.elapsed() >= Duration::from_secs(300))
                     && !stopped.load(Ordering::Acquire)
                 {
-                    let c = cfg.clone();
-                    let _ = tokio::task::spawn_blocking(move || tail::finish_backfill(&c)).await;
-                    trained = std::time::Instant::now();
+                    let (c, s) = (cfg.clone(), stopped.clone());
+                    let more = tokio::task::spawn_blocking(move || {
+                        let end = std::time::Instant::now() + SLICE;
+                        tail::tidy(&c, || {
+                            std::time::Instant::now() >= end || s.load(Ordering::Acquire)
+                        })
+                    })
+                    .await;
+                    tidied = std::time::Instant::now();
+                    backlog = matches!(more, Ok(Ok(true)));
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
+            } else {
+                backlog = true;
             }
-            backlog = !caught_up;
         }
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -252,5 +239,123 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn send(store: &Store, signal: &str, body: &Value) {
+        let (ack, _) = oneshot::channel();
+        let batch = Batch {
+            signal: signal.into(),
+            body: body.to_string().into(),
+            proto: false,
+            ack,
+        };
+        assert_eq!(persist(store, &batch), StatusCode::OK);
+    }
+    fn attributes(values: &[(&str, i64)]) -> Value {
+        values
+            .iter()
+            .map(|(k, v)| serde_json::json!({"key":k,"value":{"intValue":v.to_string()}}))
+            .collect()
+    }
+    fn span(service: &str, id: &str) -> Value {
+        serde_json::json!({"resourceSpans":[{
+            "resource":{"attributes":[{"key":"service.name","value":{"stringValue":service}}]},
+            "scopeSpans":[{"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":id,"name":"chat",
+                "attributes":attributes(&[("gen_ai.usage.input_tokens",100),("gen_ai.usage.output_tokens",7)])}]}]}]})
+    }
+    fn event(service: &str, names: [&str; 2], id: &str) -> Value {
+        serde_json::json!({"resourceLogs":[{
+            "resource":{"attributes":[{"key":"service.name","value":{"stringValue":service}}]},
+            "scopeLogs":[{"logRecords":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":id,"timeUnixNano":"1",
+                "attributes":attributes(&[(names[0],100),(names[1],7)])}]}]}]})
+    }
+    /// Sums of counted and of observed input and output tokens.
+    fn totals(store: &Store) -> Result<[i64; 4]> {
+        Ok(store.db.query_row(
+            "SELECT sum(tin),sum(tout),sum(observed_in),sum(observed_out) FROM records",
+            [],
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+        )?)
+    }
+    #[test]
+    fn logs_and_telemetry_of_one_harness_count_once() -> Result<()> {
+        use hub_schema::HarnessKind;
+        let log = r#"{"sessionId":"s","message":{"id":"m","usage":{"input_tokens":100,"output_tokens":7}}}"#;
+        let usage = ["input_tokens", "output_tokens"];
+        let mut results = vec![];
+        for order in [
+            ["log", "span", "event"],
+            ["span", "event", "log"],
+            ["event", "log", "span"],
+        ] {
+            let dir = tempfile::tempdir()?;
+            let store = Store::open(&dir.path().join("state"))?;
+            let path = dir.path().join("a.jsonl");
+            std::fs::write(&path, format!("{log}\n"))?;
+            // The second round repeats everything, as after a lost answer.
+            for step in order.iter().chain(&order) {
+                match *step {
+                    "log" => tail::tail(&store, HarnessKind::ClaudeCode, &path, false, false)?,
+                    "span" => send(&store, "traces", &span("claude-code", "b7ad6b7169203331")),
+                    _ => send(
+                        &store,
+                        "logs",
+                        &event("claude-code", usage, "b7ad6b7169203332"),
+                    ),
+                }
+            }
+            results.push(totals(&store)?);
+            let stats = store.stats()?;
+            let claude = &stats["by_source"][0];
+            assert_eq!(
+                (&claude["origin"], &claude["tokens_in"]),
+                (&"claude".into(), &100.into())
+            );
+            assert_eq!(stats["span_count"], 1);
+        }
+        assert_eq!(results, [[100, 7, 200, 14]; 3]);
+        Ok(())
+    }
+    #[test]
+    fn telemetry_of_other_services_counts_each_span_once() -> Result<()> {
+        let names = ["gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"];
+        for spans_first in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let store = Store::open(dir.path())?;
+            let trace = span("my-agent", "00f067aa0ba902b7");
+            // The event describes the same request as the span.
+            let log = event("my-agent", names, "00F067AA0BA902B7");
+            for _ in 0..2 {
+                if spans_first {
+                    send(&store, "traces", &trace);
+                    send(&store, "logs", &log);
+                } else {
+                    send(&store, "logs", &log);
+                    send(&store, "traces", &trace);
+                }
+            }
+            assert_eq!(totals(&store)?, [100, 7, 0, 0]);
+            // Not a harness, only a similar name, and without a span.
+            send(&store, "logs", &event("claudette", names, ""));
+            assert_eq!(totals(&store)?, [200, 14, 0, 0]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn harness_names_are_recognized() {
+        for (name, known) in [
+            ("claude-code", true),
+            ("codex_cli_rs", true),
+            ("gemini-cli", true),
+            ("OpenCode", true),
+            ("claudette", false),
+            ("my-codex", false),
+        ] {
+            assert_eq!(
+                usage::is_harness(&span(name, "1")["resourceSpans"][0]["resource"]),
+                known,
+                "{name}"
+            );
+        }
     }
 }

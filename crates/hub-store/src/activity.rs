@@ -29,6 +29,13 @@ impl Store {
             advance(tx, source, offset, Some((line, session)))
         })
     }
+    /// Whether usage with this key was not counted before.
+    pub fn count_once(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("INSERT OR IGNORE INTO usage_seen VALUES(?)", [key])?
+            > 0)
+    }
     pub fn append_activity(&self, rec: Record<'_>, activity: Activity<'_>) -> Result<()> {
         // Copied transcripts can have different envelopes for the same message.
         // Skip the extra CAS write but still advance this copy's cursor.
@@ -94,7 +101,7 @@ mod tests {
             store
                 .db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            7
+            VERSION
         );
         Ok(())
     }
@@ -117,6 +124,8 @@ mod tests {
             session: "a",
             tokens_in: 0,
             tokens_out: 0,
+            observed: (0, 0),
+            truncated: false,
             payload: &scrub("test"),
         };
         assert!(

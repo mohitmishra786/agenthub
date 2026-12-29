@@ -1,6 +1,6 @@
 use crate::history;
 use anyhow::{Result, ensure};
-use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner, usage_key};
+use hub_adapters::{claude, codex, discovery, gemini, opencode, parse, pruner, shorten, usage_key};
 use hub_redact::{clean, identity, scrub};
 use hub_schema::{Config, HarnessKind};
 use hub_store::{Activity, Record, Store, hash};
@@ -32,16 +32,19 @@ impl Budget<'_> {
 pub fn scan(cfg: &Config, dry: bool) -> Result<()> {
     pass(cfg, dry, None, None)?;
     if !dry {
-        finish_backfill(cfg)?;
+        tidy(cfg, || false)?;
     }
     Ok(())
 }
 
-pub(crate) fn finish_backfill(cfg: &Config) -> Result<()> {
+/// Train a dictionary and pack small files until `stop` returns true. Returns
+/// whether more files can be packed.
+pub(crate) fn tidy(cfg: &Config, stop: impl Fn() -> bool) -> Result<bool> {
     let db = Store::open(&cfg.home)?;
     if db.train().is_err() {
         eprintln!("dictionary training failed, retaining previous codec");
     }
+    let packed = db.pack(stop)?;
     // The OTLP writer can keep WAL open after the tailer's connection closes.
     // Only try after a burst. Never queue behind readers or block a writer.
     if cfg
@@ -55,7 +58,7 @@ pub(crate) fn finish_backfill(cfg: &Config) -> Result<()> {
             .db
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
     }
-    Ok(())
+    Ok(packed.more)
 }
 /// Give each harness one time slice. Return whether all logs were read to the end.
 pub fn pass(
@@ -147,7 +150,8 @@ impl Log<'_> {
             class,
         )
     }
-    fn ingest(&mut self, off: i64, text: &str) -> Result<()> {
+    /// `truncated` tells that the text is only an excerpt of the record.
+    fn ingest(&mut self, off: i64, text: &str, truncated: bool) -> Result<()> {
         self.line += 1;
         let payload = scrub(text);
         let v = match serde_json::from_str::<Value>(payload.as_str()) {
@@ -196,6 +200,8 @@ impl Log<'_> {
                 session: &self.session,
                 tokens_in: u.input,
                 tokens_out: u.output,
+                observed: (0, 0),
+                truncated,
                 payload: &payload,
             },
             Activity {
@@ -217,8 +223,8 @@ impl Log<'_> {
                     params![self.source, id],
                 )?;
             }
-            opencode::Event::Complete(text) => {
-                self.ingest(id, &text)?;
+            opencode::Event::Complete { text, truncated } => {
+                self.ingest(id, &text, truncated)?;
                 self.db.db.execute(
                     "DELETE FROM opencode_pending WHERE source=? AND off=?",
                     params![self.source, id],
@@ -231,6 +237,7 @@ impl Log<'_> {
         Ok(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM leases)
             OR EXISTS(SELECT 1 FROM historical WHERE file=?2)
             OR EXISTS(SELECT 1 FROM corruptions WHERE source=?1 OR file=?2)
+            OR EXISTS(SELECT 1 FROM records WHERE source=?1 AND truncated)
             OR EXISTS(SELECT 1 FROM turn_states WHERE session IN (SELECT session FROM records WHERE source=?1)
                 AND state IN ('incomplete','unknown'))",params![self.source,self.file],|r|r.get(0))?)
     }
@@ -242,8 +249,8 @@ impl Log<'_> {
         let mut pos = 0i64;
         let mut reader = BufReader::new(fs::File::open(p)?);
         let mut bytes = Vec::new();
-        while let Some(n) = read_complete(&mut reader, &mut bytes)? {
-            ensure!(n <= MAX_LINE, "oversized record");
+        while let Some((n, size)) = read_complete(&mut reader, &mut bytes)? {
+            ensure!(size == Size::Whole, "oversized record");
             pos += n as i64;
             let id: String = self.db.db.query_row(
                 "SELECT blob FROM records WHERE source=? AND off=?",
@@ -274,30 +281,36 @@ impl Log<'_> {
     }
 }
 
+/// Longer records are shortened while they are read.
 const MAX_LINE: usize = 4 * 1024 * 1024;
-/// Drain even an oversized record with bounded memory. Never commit a partial tail.
-fn read_complete(reader: &mut dyn BufRead, bytes: &mut Vec<u8>) -> Result<Option<usize>> {
+#[derive(PartialEq)]
+enum Size {
+    Whole,
+    Shortened,
+    /// Too large, and no JSON that could be shortened.
+    Rejected,
+}
+/// Reads one record with bounded memory. Never commits a partial tail.
+fn read_complete(reader: &mut dyn BufRead, bytes: &mut Vec<u8>) -> Result<Option<(usize, Size)>> {
     bytes.clear();
-    let mut n = reader.take(MAX_LINE as u64 + 1).read_until(b'\n', bytes)?;
-    if !bytes.ends_with(b"\n") {
-        if n <= MAX_LINE {
-            return Ok(None);
-        }
-        loop {
-            let buf = reader.fill_buf()?;
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            let end = buf.iter().position(|b| *b == b'\n');
-            let size = end.map_or(buf.len(), |i| i + 1);
-            reader.consume(size);
-            n += size;
-            if end.is_some() {
-                break;
-            }
-        }
+    let n = reader.take(MAX_LINE as u64 + 1).read_until(b'\n', bytes)?;
+    if bytes.ends_with(b"\n") {
+        return Ok(Some((n, Size::Whole)));
     }
-    Ok(Some(n))
+    if n <= MAX_LINE {
+        return Ok(None);
+    }
+    let start = std::mem::take(bytes);
+    let Some(line) = shorten::line(&mut start.as_slice().chain(reader))? else {
+        return Ok(None);
+    };
+    let size = if let Some(text) = line.text {
+        *bytes = text.into_bytes();
+        Size::Shortened
+    } else {
+        Size::Rejected
+    };
+    Ok(Some((line.size, size)))
 }
 
 // Avoid copying an unchanged vendor DB every time the daemon wakes.
@@ -512,7 +525,7 @@ fn tail_within(
                 offset = n;
             }
             for (i, m) in messages.iter().enumerate().skip(offset as usize) {
-                log.ingest(i as i64 + 1, &m.to_string())?;
+                log.ingest(i as i64 + 1, &m.to_string(), false)?;
             }
         }
         return Ok(true);
@@ -532,15 +545,15 @@ fn tail_within(
         unread = store.batch(|| {
             let start = Instant::now();
             for _ in 0..BATCH_RECORDS {
-                let Some(n) = read_complete(&mut reader, &mut bytes)? else {
+                let Some((n, size)) = read_complete(&mut reader, &mut bytes)? else {
                     return Ok(false);
                 };
                 offset += n as i64;
-                if n > MAX_LINE {
+                if size == Size::Rejected {
                     log.line += 1;
                     log.invalid(offset, "oversized")?;
                 } else if let Ok(text) = std::str::from_utf8(&bytes) {
-                    log.ingest(offset, text)?;
+                    log.ingest(offset, text, size == Size::Shortened)?;
                 } else {
                     log.line += 1;
                     log.invalid(offset, "invalid_utf8")?;
